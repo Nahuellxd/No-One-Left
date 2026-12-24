@@ -1,7 +1,9 @@
+🌐 [English](CHANGELOG.md) · **Español**
+
 # Cambios
 
 Versiones de este fork. La base es [Awperati/tlou2-coop](https://github.com/Awperati/tlou2-coop). «Confirmado» significa visto
-en una partida real entre dos PC.
+en una partida real entre dos PC. [Volver al README](../README.es.md)
 
 ## 8.1 (24/12/2026)
 - Agarre: se inicia una sola vez y a la víctima ya tomada no se la mueve. En la 8 una función del juego se cortaba ahí, y después el juego se cerró.

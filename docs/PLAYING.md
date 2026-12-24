@@ -1,6 +1,6 @@
 # Playing TLOU2 Co-op
 
-> Guía del proyecto original. Para instalar y jugar esta versión, ver el [README](../README.md).
+> Guide from the original project. To install and play this version, see the README: [English](../README.md) · [Español](../README.es.md).
 
 Two PCs, each with its own copy of *The Last of Us Part II Remastered*. One PC is the **host**: its story is the
 one you both play. The other is the **partner**. On each PC, your partner shows up as a second player in their
