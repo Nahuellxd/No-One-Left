@@ -20,10 +20,18 @@
 
 namespace coop {
 
+// The game's own function behind a hook: SendAttack / PostAttack, and Player::HandleAttackEvent.
+using AttackPassFn = uint64_t (*)(uint64_t info, uint64_t target);
+using CloneBurnPassFn = void (*)(uint64_t player, uint64_t event, uint64_t info);
+
 struct CombatRules {
     bool friendlyFire = false;        // the clone may hurt our player
     bool cloneTakesDamage = false;    // anything here may hurt the clone
     bool cloneDealsDamage = false;    // the clone's attacks hurt enemies here
+    bool mirrorEnemyHits = false;     // the clone's attacks reach enemies here (they flinch, bleed, burn), and the health
+                                      // they take is put back: her own PC sends the damage
+    bool friendlyFlames = false;      // the other player's fire burns our player, as our own does
+    bool cloneBurning = false;        // the other player says fire is hurting them now: their clone burns too
 };
 
 enum class AttackVerdict : uint8_t {
@@ -31,14 +39,22 @@ enum class AttackVerdict : uint8_t {
     DropCloneVictim,     // aimed at the clone
     DropFriendlyFire,    // the clone at our player
     DropCloneAttacker,   // the clone at anything else (enemies, objects)
+    MirrorCloneAttacker, // the same, but an enemy shows the hit (the bridge drops it for anything else)
+    BurnClone,           // fire on the clone while the other player burns: shown, her health put back
 };
 
 // victim / attacker: player index of each end (0 = our player, 1 = the clone, -1 = not a player or
 // unknown).
-inline AttackVerdict JudgeAttack(const CombatRules& r, int victim, int attacker) {
+// kind: AttackInfo+24.
+constexpr uint32_t kAttackBullet = 0, kAttackMelee = 1, kAttackFlame = 4;   // 2: the burst of a molotov or bomb
+inline AttackVerdict JudgeAttack(const CombatRules& r, int victim, int attacker, uint32_t kind = ~0u) {
+    if (kind == kAttackFlame) {
+        if (victim == 1 && !r.cloneTakesDamage) return r.cloneBurning ? AttackVerdict::BurnClone : AttackVerdict::DropCloneVictim;
+        if (victim == 0 && attacker == 1 && r.friendlyFlames) return AttackVerdict::Allow;
+    }
     if (victim == 1 && !r.cloneTakesDamage) return AttackVerdict::DropCloneVictim;
     if (attacker == 1 && victim == 0 && !r.friendlyFire) return AttackVerdict::DropFriendlyFire;
-    if (attacker == 1 && victim != 0 && victim != 1 && !r.cloneDealsDamage) return AttackVerdict::DropCloneAttacker;
+    if (attacker == 1 && victim != 0 && victim != 1 && !r.cloneDealsDamage) return r.mirrorEnemyHits ? AttackVerdict::MirrorCloneAttacker : AttackVerdict::DropCloneAttacker;
     return AttackVerdict::Allow;
 }
 
@@ -47,6 +63,8 @@ inline const char* VerdictName(AttackVerdict v) {
     case AttackVerdict::DropCloneVictim: return "dropped (the clone takes no hits here)";
     case AttackVerdict::DropFriendlyFire: return "dropped (friendly fire)";
     case AttackVerdict::DropCloneAttacker: return "dropped (the clone's hit counts on her own PC)";
+    case AttackVerdict::MirrorCloneAttacker: return "shown on enemies only (its damage counts on her own PC)";
+    case AttackVerdict::BurnClone: return "shown (the other player is burning)";
     default: return "allowed";
     }
 }
@@ -59,6 +77,7 @@ struct AttackRecord {
     uint32_t type = 0;         // AttackInfo+24 (attack kind)
     uint64_t attackerType = 0; // the attacker process's type id (+72), 0 = none
     uintptr_t attackerProc = 0, victimProc = 0;
+    char attackerName[64] = {}, victimName[64] = {};   // read in the hook: a thrown bottle is gone by the time of the log
 };
 
 // Fixed ring of the latest records: the hooks run on game threads and must never allocate.

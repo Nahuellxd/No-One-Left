@@ -1076,7 +1076,7 @@ PCs, wearing their character's model.
 ### Clone mode live test checklist (run when PC A's game is already in front; never force focus)
 Setup: both PCs on the same build (check the `build ...` stamp in both logs), PC B joined, clone mode on
 (log `clone: player 1 ready as 'dina-player'` on PC A, `'ellie-seattle'` on PC B). PC B commands go to its
-`tlou2-coop\cmd.txt` over SSH (`ssh -i ~/.ssh/tlou2_pcb sharn@192.168.0.238`); PC B's game must be in front too.
+`tlou2-coop\cmd.txt` over SSH (`[historical machine-access command omitted]`); PC B's game must be in front too.
 The queued script `scratchpad/clonetest.sh` does steps 1-3 by itself.
 
 | # | Check | How | Pass |
@@ -1279,7 +1279,7 @@ unit test that joins a client through the relay and passes a PlayerState and a r
   579 -> 579, handles 1770 -> 1769, trampoline slots 20 -> 20; log "player 1 is still there from before the reload,
   re-dressing her".
 - M8 step 4 (games over the relay): pass for the connection. At 08:58:23 PC B's game joined PC A's game through
-  coop_relay on PC A (`relay: joining through 192.168.0.237:47830: ok`, `joined as slot 1`); the relay forwarded 349
+  coop_relay on PC A (`relay: joining through 192.0.2.1:47830: ok`, `joined as slot 1`); the relay forwarded 349
   packets, 0 dropped; both went back to LAN with `relay off`. The walk part needs PC B's game in front (its pad is
   focus-gated), so no movement samples yet.
 - Catch-up A/B: no samples for the same reason (PC B did not move).
@@ -1407,7 +1407,7 @@ unit test that joins a client through the relay and passes a PlayerState and a r
 - Next: lower PC B's texture quality one step (owner's call, game setting); or have the mod log the process's dedicated
   and shared GPU memory once a minute (`\GPU Process Memory(*)`) so the next corruption can be matched to a number.
 - Sampler running on PC B since 05:16 (until 09:16 or the game exits): `tools/live/vramlog.ps1`, output
-  `C:\Users\sharn\tlou2-vram.log`, one line a minute (VRAM, shared, working set, private). First line: 5.10 GB VRAM,
+  `<USER_DIR>\tlou2-vram.log`, one line a minute (VRAM, shared, working set, private). First line: 5.10 GB VRAM,
   1.67 GB shared. When the glitch comes back, note the time and read the lines just before it.
 
 ## Player state machine ids and a real jump signal (2026-10-20, static RE)

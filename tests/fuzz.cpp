@@ -52,6 +52,9 @@ int main(int argc, char** argv) {
     ps.padHeld = 0x8000000000000020ull; ps.aimYaw = -1.f; ps.aimPitch = 0.2f; ps.gesture = 0xD8AD71F5DB29687Full;
     ps.state = 0x15A477E9F9A165ADull;
     Fuzz("PlayerState", ps, rng, iters);
+    ps.releaseView = ThrowView{-2.548f, -0.306f};
+    ps.storyDina = Vec3{107, 5, 100};
+    Fuzz("PlayerStateExt", ps, rng, iters);
 
     std::vector<EnemyState> es(5); for (size_t i = 0; i < es.size(); ++i) { es[i].sid = 1000 + i; es[i].health = 50.f; es[i].flags = 1; }
     Fuzz("EnemyState[]", es, rng, iters);

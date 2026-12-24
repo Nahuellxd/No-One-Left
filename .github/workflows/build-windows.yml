@@ -1,0 +1,46 @@
+name: Build Windows binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure x64 Release build
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Compile
+        run: cmake --build build --config Release --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Assemble distributable files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tlou2-coop | Out-Null
+          Copy-Item config/* dist/tlou2-coop/ -Recurse
+          foreach ($file in @('coop.dll','coop_inject.dll','coop_launcher.exe','version.dll','coop_lan_sim.exe')) {
+            $path = Join-Path 'build/Release' $file
+            if (Test-Path $path) { Copy-Item $path dist/tlou2-coop/ }
+          }
+          if (!(Test-Path 'dist/tlou2-coop/coop.dll')) { throw 'coop.dll was not produced' }
+          if (!(Test-Path 'dist/tlou2-coop/coop_inject.dll')) { throw 'coop_inject.dll was not produced' }
+          if (!(Test-Path 'dist/tlou2-coop/coop_launcher.exe')) { throw 'coop_launcher.exe was not produced' }
+
+      - name: Upload compiled package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlou2-coop-windows-x64
+          path: dist/tlou2-coop/
+          if-no-files-found: error
+          retention-days: 14

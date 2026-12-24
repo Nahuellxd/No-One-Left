@@ -1,3 +1,6 @@
+#include "core/throwcue.h"
+#include "core/hostmirror.h"
+#include "core/lookguard.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -5,8 +8,12 @@
 #include <utility>
 // Unit tests for the game-independent core. Run: build\coop_tests.exe
 #include "core/config.h"
+#include "core/clonecontext.h"
+#include "core/storydina.h"
 #include "core/protocol.h"
 #include "core/relay.h"
+#include "core/relocate.h"
+#include "core/npccombat.h"
 #include "core/clonedrive.h"
 #include "core/combatsync.h"
 #include "core/clocksync.h"
@@ -592,11 +599,282 @@ static void TestGestureSync() {
 }
 
 // Combat sync (core/combatsync.h): the partner's weapon state through the wire onto the clone.
+static void TestThrowCue() {
+    CHECK(kInventoryState == 0x1f0d05eb8a0e0f3full);
+    for (auto gesture : {0x9f9110dcbdc3183dull, 0xf290644379a2a05eull}) {
+        ThrowCue cue;
+        CombatReading r;
+        CombatWire w;
+        r.weapon = w.weapon = 0x2a3164cb4a1c95d9ull;
+        r.aimingThrowable = true;
+        CHECK(!cue.Update(1000, r, 0, {1, -.3f}, w, false, 0));
+        r.aimingThrowable = false;
+        auto cancelled = cue;
+        CHECK(!cancelled.Update(1100, r, 0, {}, w, false, 0));
+        CHECK(!cancelled.Update(2000, r, gesture, {}, w, false, 0));
+        CombatReplay replay;
+        CombatReading clone;
+        CHECK(replay.Update(1000, w, clone, true).draw == r.weapon);
+        CHECK(cue.Update(1100, r, gesture, {}, w, false, 0));
+        CHECK(w.throwSeq == 1 && cue.inferred && cue.view.pitch == -.3f);
+        auto a = replay.Update(1100, w, clone, true, cue.view);
+        CHECK(!a.throwPressed && a.holdView && !a.draw);
+        auto expired = replay;
+        clone.weapon = r.weapon;
+        clone.aimingThrowable = true;
+        CHECK(expired.Update(2500, w, clone, true).throwCancelled);
+        auto swapped = replay;
+        auto gun = w; gun.weapon = 42; gun.clip = 6;
+        auto blocked = swapped.Update(1150, gun, clone, true);
+        CHECK(blocked.throwCancelled && !blocked.throwPressed);
+        auto slow = replay;
+        clone.switching = true;
+        CHECK(!slow.Update(1800, w, clone, true).throwPressed);
+        clone.switching = false;
+        CHECK(slow.Update(2300, w, clone, true).throwPressed);
+        a = replay.Update(1200, w, clone, true);
+        CHECK(a.throwPressed && a.view.yaw == 1 && a.view.pitch == -.3f);
+        CHECK(!replay.Update(1300, w, clone, true).throwPressed);
+        CHECK(!cue.Update(1200, r, gesture, {}, w, false, 1));
+        ++w.throwSeq;
+        r.weapon = 123; r.clip = 6;
+        CHECK(!cue.Update(1250, r, 0, {}, w, true, 1) && w.throwSeq == 1);
+        r.state = kInventoryState;
+        CHECK(!cue.Update(1500, r, gesture, {}, w, false, 1) && !w.weapon && !w.flags);
+        ThrowCue native;
+        r.state = 0; r.clip = -1; r.aimingThrowable = true;
+        CHECK(native.Update(2000, r, 0, {}, w, true, 0));
+        CHECK(!native.Update(2100, r, gesture, {}, w, false, 1));
+    }
+}
+
+static void TestHostMirror() {
+    CHECK(HostMirror::Allowed(true, 0, true, false, true));
+    CHECK(!HostMirror::Allowed(true, 1, true, false, true));
+    CHECK(!HostMirror::Allowed(false, 0, true, false, true));
+    CHECK(!HostMirror::Allowed(true, 0, false, false, true));
+    CHECK(!HostMirror::Allowed(true, 0, true, true, true));
+    CHECK(!HostMirror::Allowed(true, 0, true, false, false));
+    HostMirror mirror;
+    mirror.Request(100);
+    CHECK(mirror.Waiting(120099));
+    CHECK(!mirror.Waiting(120100));
+    mirror.Stop();
+    CHECK(!mirror.Waiting(101));
+    mirror.Request(200);
+    PlayerState s{};
+    s.pos.x = NAN;
+    CHECK(!mirror.Start(s));
+    CHECK(mirror.Waiting(201));
+    s.pos = {100, 20, 300};
+    CHECK(mirror.Start(s));
+    CHECK(!mirror.deadline && mirror.enabled);
+    s.yaw = 1.5f;
+    s.moveX = 0.3f; s.padHeld = 123; s.weapon = 456; s.flags = 3 | kJumped;
+    s.throws = 7; s.gesture = 8; s.stance = 2; s.releaseView = ThrowView{1, 2};
+    auto f = mirror.Frame(s);
+    CHECK(f.pos.x == 102 && f.pos.z == 300 && s.pos.x == 100);
+    CHECK(f.weapon == 456 && f.flags == 3 && f.throws == 7);
+    CHECK(f.padHeld == (123 & ~0x20) && f.moveX == s.moveX && f.yaw == s.yaw);
+    CHECK(f.gesture == 8 && f.stance == 2 && f.releaseView.has_value());
+    s.flags = 8;
+    CHECK(!HostMirror::Valid(s));
+    s.flags = 0; s.aimYaw = NAN;
+    CHECK(!HostMirror::Valid(s));
+}
+
+static void TestLookGuard() {
+    CHECK(!FreshPeerPosition(100, 0));
+    CHECK(!FreshPeerPosition(100, 101));
+    CHECK(FreshPeerPosition(1099, 100));
+    CHECK(!FreshPeerPosition(1100, 100));
+    CHECK(!FreshPeerPosition(25780, 13608));
+    LookGuard g{11, 2, 7};
+    using Step = LookGuard::Step;
+    CHECK(g.Matches(11, 2, 7));
+    CHECK(!g.Matches(12, 2, 7));
+    CHECK(!g.Matches(11, 3, 7));
+    CHECK(!g.Matches(11, 2, 8));
+    CHECK(g.Poll(1000, true, 1) == Step::Wait);
+    CHECK(g.Poll(2000, false, 1) == Step::Wait);
+    CHECK(g.Poll(3000, true, 1) == Step::Wait);
+    CHECK(g.Poll(4000, true, 1) == Step::Wait);
+    CHECK(g.Poll(5000, true, 1) == Step::Request);
+    g.Accepted(5000);
+    CHECK(g.Poll(6499, true, 2) == Step::Wait);
+    CHECK(g.Poll(6500, true, 0) == Step::Wait);
+    CHECK(g.Poll(6600, false, 2) == Step::Wait);
+    auto stalled = g;
+    CHECK(stalled.Poll(15001, false, 1) == Step::Cancel);
+    CHECK(g.Poll(6700, true, 2) == Step::Show);
+    CHECK(g.Poll(7199, true, 2) == Step::Wait);
+    auto changed = g, pending = g;
+    CHECK(changed.Poll(7200, true, 3) == Step::Cancel);
+    CHECK(pending.Poll(7200, false, 2) == Step::Cancel);
+    CHECK(g.Poll(7200, true, 2) == Step::Reset);
+    CHECK(LookGuard{}.Poll(60000, true, 1) == Step::Cancel);
+}
+
+static void TestCloneContext() {
+    CHECK(!DeferWatchtowerSetup("world-watchtower", "wat-explore-start"));
+    CHECK(DeferWatchtowerSetup("world-watchtower", ""));
+    CHECK(DeferWatchtowerSetup("world-watchtower", "menu"));
+    CHECK(!DeferWatchtowerSetup("world-watchtower", "wat-explore-capitol-hill"));
+    CHECK(!DeferWatchtowerSetup("other", "wat-explore-start"));
+    SlotRecovery recovery;
+    CloneSlot live{100, 200, 7647, 7647, true};
+    CloneSlot retired{100, 300, 7647, 8210, true};
+    CHECK(!recovery.Available({}, 10));
+    CHECK(!recovery.Available(retired, 100));
+    CHECK(!recovery.Available(retired, 6100)); // unknown occupant
+    CHECK(!recovery.Available(live, 7000));
+    CHECK(!recovery.Available(retired, 7100));
+    CHECK(!recovery.Available(retired, 12099));
+    CHECK(recovery.Available(retired, 12100));
+    CHECK(!recovery.Available(live, 12101));
+    CHECK(!recovery.Available(retired, 12200));
+    CHECK(!recovery.Available({}, 12300));
+    CHECK(!recovery.Available(retired, 18000));
+    retired.process++;
+    CHECK(!recovery.Available(retired, 23000));
+    CHECK(recovery.Available(retired, 28000));
+    retired.id++;
+    CHECK(!recovery.Available(retired, 34000));
+    CHECK(recovery.Available({0,0,0,0,true}, 35000));
+    CHECK(!PartnerLookReady(false, 90000, 100, 100));
+    CHECK(!PartnerLookReady(true, 90000, 89000, 100));
+    CHECK(!PartnerLookReady(true, 90000, 100, 89000));
+    CHECK(PartnerLookReady(true, 95000, 90000, 100));
+    CHECK(!PartnerLookReady(true, 95000, 95001, 100));
+    ClonePackages packages;
+    packages.Reset();
+    const auto old = packages.Ticket();
+    packages.Complete(old, true);
+    CHECK(packages.Ready());
+    packages.Reset();
+    CHECK(!packages.Ready());
+    packages.Complete(old, true);
+    CHECK(!packages.Ready());
+    const auto current = packages.Ticket();
+    packages.Complete(current, true);
+    packages.Complete(old, false);
+    CHECK(packages.Ready());
+    packages.Complete(current, false);
+    CHECK(!packages.Ready());
+
+    CloneContext c;
+    CHECK(!c.Supports(true, true, "dina-player"));
+    CHECK(c.Update(true, "world-game-start", 1));
+    CHECK(!c.Supports(false, true, "ellie-seattle"));
+    CHECK(c.Update(true, "chapter", 2));
+    CHECK(!c.Update(true, "chapter", 2));
+    CHECK(c.Supports(true, true, "dina-player"));
+    CHECK(!c.Supports(true, false, "dina-player"));
+    CHECK(!c.Supports(true, true, "ellie-seattle"));
+    CHECK(c.Supports(false, true, "ellie-seattle"));
+    CHECK(!c.Supports(false, true, "dina-player"));
+    CHECK(c.Update(true, "chapter", 3));
+    CHECK(c.Update(true, "next", 3));
+    CHECK(c.Update(false, "next", 3));
+    CHECK(!c.Supports(true, true, "dina-player"));
+    CHECK(c.Update(true, "next", 3));
+}
+
+static void TestStoryAndRelease() {
+    PlayerState s, result;
+    s.combat.throwSeq = 6;
+    Writer legacy;
+    Write(legacy, s);
+    s.releaseView = ThrowView{-2.548f, -0.306f};
+    s.storyDina = Vec3{107, 5, 100};
+    Writer packet;
+    Write(packet, s);
+    Reader r(packet.data().data(), packet.data().size());
+    CHECK(Read(r, result) && !r.remaining() && result.combat.throwSeq == 6);
+    CHECK(result.releaseView && result.releaseView->pitch == -0.306f);
+    CHECK(result.storyDina && result.storyDina->x == 107);
+    Reader old(legacy.data().data(), legacy.data().size());
+    CHECK(Read(old, result) && !result.releaseView && !result.storyDina);
+    for (size_t n = legacy.data().size() + 1; n < packet.data().size(); ++n) {
+        Reader cut(packet.data().data(), n);
+        CHECK(!Read(cut, result));
+    }
+    s.releaseView->yaw = NAN;
+    Writer bad; Write(bad, s); Reader broken(bad.data().data(), bad.data().size());
+    CHECK(!Read(broken, result));
+
+    CombatReplay replay;
+    CombatReading clone;
+    CombatWire w;
+    w.weapon = 0x2a3164cb4a1c95d9ull;
+    w.flags = kCombatAim;
+    replay.Update(1000, w, clone, true);
+    ++w.throwSeq;
+    w.flags = 0;
+    auto a = replay.Update(1050, w, clone, true, {-2.548f, -0.306f});
+    CHECK(a.throwPressed && a.holdView && a.aim && !a.fire);
+    a = replay.Update(1200, w, clone, true, {1, 0});
+    CHECK(a.holdView && a.view.yaw == -2.548f && a.view.pitch == -0.306f && !a.throwPressed);
+    // The object leaves the hand about 300 ms after the press: the view stays until then, the aim (LT) does not.
+    { auto later = replay; CHECK(!later.Update(1800, w, clone, true).holdView); }
+    a = replay.Update(1300, w, clone, true);
+    CHECK(a.holdView && a.view.yaw == -2.548f && !a.aim);
+    w.flags = kCombatAimThrow;
+    ++w.throwSeq;
+    CHECK(replay.Update(1400, w, clone, true).holdView);
+    CHECK(!replay.Update(1410, w, clone, false).holdView);
+    CHECK(!replay.Update(1450, w, clone, true).throwPressed);
+
+    StoryDrift guard;
+    Vec3 me{100,5,100}, npc{102,5,100}, target{107,5,100};
+    for (int t = 1000; t < 3000; t += 500) CHECK(!guard.Correct(t, npc, target, me));
+    CHECK(guard.Correct(3000, npc, target, me));
+    CHECK(!guard.Correct(3500, npc, target, me));
+    for (int t = 14000; t <= 17000; t += 500) {
+        CHECK(!guard.Correct(t, npc, {107,7,100}, me));
+        CHECK(!guard.Correct(t, npc, {NAN,5,100}, me));
+        CHECK(!guard.Correct(t, npc, {120,5,100}, me));
+        CHECK(!guard.Correct(t, npc, me, me));
+    }
+    for (int t = 18000; t <= 22000; t += 1000) CHECK(!guard.Correct(t, npc, target, me));
+}
+
 static void TestCombatSync() {
+    {
+        PlayerTickOrder order;
+        CHECK(order.Accept(0) && order.Accept(0)); // legacy simulator
+        CHECK(order.Accept(0xfffffffeu));
+        CHECK(order.Accept(0));
+        CHECK(!order.Accept(0) && !order.Accept(0xffffffffu));
+        CHECK(order.Accept(1));
+        order = {};
+        CHECK(order.Accept(100));
+        CombatReplay replay;
+        CombatReading body;
+        CombatWire wire;
+        wire.grenade = 42;
+        wire.throwSeq = 255;
+        replay.Update(1000, wire, body, true);
+        wire.grenade = 0;
+        wire.throwSeq = 0;
+        CHECK(order.Accept(103)); // packets 101 and 102 lost, counter wrapped
+        auto action = replay.Update(1150, wire, body, true);
+        CHECK(action.aim && action.triggerUntil > 1150);
+        CHECK(!order.Accept(102) && !order.Accept(103));
+        CHECK(order.Accept(104));
+        action = replay.Update(1450, wire, body, true);
+        CHECK(!action.aim && action.triggerUntil <= 1450);
+        replay.Update(2000, wire, body, false);
+        wire.throwSeq = 7;
+        action = replay.Update(2100, wire, body, true);
+        CHECK(!action.aim && !action.triggerUntil);
+        ++wire.throwSeq;
+        CHECK(replay.Update(2200, wire, body, true).triggerUntil > 2200);
+    }
     const uint64_t pistol = CombatFnv("pistol-a-semi-auto"), rifle = CombatFnv("rifle-rembrandt-bolt"), molotov = CombatFnv("molotov");
     {   // Round trip of the tail.
         PlayerState s; s.combat.weapon = pistol; s.combat.grenade = molotov; s.combat.clip = 7; s.combat.flags = kCombatAim | kCombatReload;
-        s.combat.fireSeq = 255; s.combat.throwSeq = 3; s.combat.reloadSeq = 9; s.combat.meleeSeq = 1;
+        s.combat.fireSeq = 255; s.combat.throwSeq = 3; s.combat.reloadSeq = 9; s.combat.meleeSeq = 1; s.combat.meleeAction = 0x123456789abcdef0ull;
         Writer w; Write(w, s); Reader r(w.data().data(), w.data().size()); PlayerState o;
         CHECK(Read(r, o) && o.combat == s.combat && r.remaining() == 0);
         PlayerState neg; neg.combat.clip = -1; Writer w2; Write(w2, neg); Reader r2(w2.data().data(), w2.data().size()); PlayerState o2;
@@ -628,6 +906,80 @@ static void TestCombatSync() {
         }
         t += 33; r.firing = false; r.state = kStateMelee; snd.Update(t, r); CHECK(snd.swung && snd.wire.meleeSeq == 1 && (snd.wire.flags & kCombatMelee));
         t += 33; snd.Update(t, r); CHECK(!snd.swung);
+    }
+    {   // A blow waits until she holds the weapon and is done switching (live 2026-12-22: X was lost while drawing).
+        const uint64_t pipe = CombatFnv("pipe"), move = CombatFnv("Move");
+        auto run = [&](bool enters, unsigned long long armedAt, unsigned long long readyAt, uint64_t weapon, int blows) {
+            CombatReplay rep; CombatWire p; CombatReading her; her.state = move;
+            rep.Update(1000, p, her, true);
+            p.weapon = weapon; std::vector<unsigned long long> presses; unsigned long long last = 0;
+            for (unsigned long long t = 1033; t < 5000; t += 33) {
+                if (t == 1033) p.meleeSeq = 1;
+                if (blows > 1 && t == 1033 + 33 * 40) p.meleeSeq = 2;
+                if (weapon && t >= armedAt) her.weapon = weapon;
+                her.switching = weapon && t >= armedAt && t < readyAt;
+                auto a = rep.Update(t, p, her, true);
+                if (a.meleeUntil > t && a.meleeUntil != last) { last = a.meleeUntil; presses.push_back(t); }
+                if (enters) her.state = !presses.empty() && t - presses.back() < 900 && (!weapon || presses.back() >= readyAt) ? kStateMelee : move;
+            }
+            return presses;
+        };
+        auto a = run(true, 1090, 1600, pipe, 1); CHECK(a.size() == 1 && a[0] >= 1600 && a[0] < 1640);
+        a = run(true, 0, 0, pipe, 2); CHECK(a.size() == 2 && a[0] == 1033 && a[1] == 1033 + 33 * 40);   // in hand: at once, one each
+        a = run(true, 0, 0, 0, 1); CHECK(a.size() == 1 && a[0] == 1033);                                 // bare hands: at once
+        a = run(false, 9000, 9000, pipe, 1); CHECK(a.size() == 2 && a[0] >= 2033 && a[0] < 2100);        // never drawn: after the wait, one retry
+    }
+    {   // A 3-blow combo with its attacks named (as live 19:38): three starts by name, in order, no X; refused: X last.
+        const uint64_t pipe = CombatFnv("pipe"), move = CombatFnv("Move");
+        for (bool works : {true, false}) {
+            CombatSender snd; CombatReplay rep; CombatReading me, her; me.state = her.state = move;
+            std::vector<uint64_t> starts; int xs = 0; unsigned long long startedAt = 0, lastX = 0;
+            for (unsigned long long t = 1000; t < 9000; t += 33) {
+                const int g = int(t) - 2000, blow = g < 0 ? -1 : g < 500 ? 0 : g < 1130 ? 1 : g < 2800 ? 2 : -1;
+                me.weapon = blow >= 0 || g > 0 ? pipe : 0; me.state = blow >= 0 ? kStateMelee : move;
+                me.attack = blow >= 0 ? 0x60b0 - 0x1f0 * blow : 0; me.action = blow >= 0 ? 100 + blow : 0;
+                snd.Update(t, me);
+                her.switching = her.weapon && g < 1000;
+                auto a = rep.Update(t, snd.wire, her, true);
+                if (a.draw) her.weapon = a.draw;
+                if (a.meleeStart) { starts.push_back(a.meleeStart); startedAt = t; CHECK(her.weapon == pipe); }
+                if (a.meleeUntil > t && a.meleeUntil != lastX) { lastX = a.meleeUntil; ++xs; }
+                her.state = works && startedAt && t - startedAt < 700 ? kStateMelee : move;
+            }
+            CHECK(snd.wire.meleeSeq == 3);
+            if (works) { CHECK(starts == (std::vector<uint64_t>{100, 101, 102})); CHECK(xs == 0); }
+            else { CHECK(starts.size() >= 4 && starts.front() == 100 && starts.back() == 102); CHECK(xs == 1); }
+        }
+    }
+    {   // Her process moves in memory: not a departure. A slot that stays empty, or another process, is.
+        ClonePresence p; const CloneSlot at{1, 100, 7, 7, true}, moved{1, 200, 7, 7, true}, gone{1, 0, 7, 0, true}, cleared{1, 100, 7, 0, true};
+        CHECK(!p.Update(gone, 900));
+        CHECK(p.Update(at, 1000) && p.Update(gone, 1016) && p.Update(cleared, 1032) && p.Update({}, 1048) && p.Update(moved, 1064));
+        CHECK(p.Update(gone, 2000) && p.Update(gone, 2499) && !p.Update(gone, 2500) && !p.Update(gone, 2600));
+        CHECK(p.Update(at, 3000) && !p.Update({0, 0, 0, 0, true}, 3016));
+        CHECK(p.Update(at, 4000) && !p.Update({1, 0, 8, 0, true}, 4016));
+    }
+    {   // The game answers: refused while she draws and during the blow before, taken after. Three blows, in order, no X.
+        const uint64_t pipe = CombatFnv("pipe"), move = CombatFnv("Move");
+        for (int mode : {0, 1}) {   // 0: refuses when busy, 1: always refuses
+            CombatReplay rep; CombatWire w; CombatReading her; her.state = move; w.weapon = pipe;
+            rep.Update(900, w, her, true);
+            std::vector<uint64_t> taken; int xs = 0, asked = 0; unsigned long long freeAt = 2600, inUntil = 0, lastX = 0;
+            for (unsigned long long t = 1000; t < 9000; t += 33) {
+                for (int i = 0; i < 3; ++i) if (t >= 2000ull + 600 * i && t < 2033ull + 600 * i) { ++w.meleeSeq; w.meleeAction = 100 + i; }
+                her.state = t < inUntil ? kStateMelee : move;
+                auto a = rep.Update(t, w, her, true);
+                if (a.draw) her.weapon = a.draw;
+                if (a.meleeStart) {
+                    ++asked; const bool yes = mode == 0 && t >= freeAt;
+                    if (yes) { taken.push_back(a.meleeStart); freeAt = t + 550; inUntil = t + 700; }
+                    rep.MeleeAnswer(t, yes);
+                }
+                if (a.meleeUntil > t && a.meleeUntil != lastX) { lastX = a.meleeUntil; ++xs; }
+            }
+            if (mode == 0) { CHECK(taken == (std::vector<uint64_t>{100, 101, 102})); CHECK(xs == 0); }
+            else { CHECK(asked > 5 && asked < 80); CHECK(xs == 1); }
+        }
     }
     {   // Wire with loss onto the clone: a fight of shots, a reload, a switch, a throw and a holster.
         CombatSender snd; CombatReplay rep; CombatReading me, her;
@@ -709,6 +1061,22 @@ static void TestCombatSync() {
         // Throwable selection follows the partner's aimed grenade once per change.
         CombatReplay g; CombatWire gw; gw.grenade = molotov; a = g.Update(1000, gw, her, true); CHECK(a.selectGrenade == molotov);
         a = g.Update(1033, gw, her, true); CHECK(a.selectGrenade == 0);
+        // Throw aim retention must not block the firearm holster or survive stale packets.
+        CombatReplay tr; CombatWire tw; tw.weapon = rifle; tw.clip = 4;
+        CombatReading th; th.weapon = rifle; th.clip = 4;
+        tr.Update(1000, tw, th, true);
+        tw.weapon = 0; tw.clip = -1; tw.grenade = molotov; tw.flags = kCombatAimThrow;
+        tr.Update(1100, tw, th, true);
+        tw.grenade = 0; tw.flags = 0; tw.throwSeq = 1;
+        a = tr.Update(1200, tw, th, true); CHECK(a.holster && a.aim && a.triggerUntil > 1200);
+        th.weapon = 0; th.clip = -1;
+        a = tr.Update(1300, tw, th, true); CHECK(a.aim && a.triggerUntil <= 1300);
+        a = tr.Update(1450, tw, th, true); CHECK(!a.aim);
+        tw.grenade = molotov; tw.flags = kCombatAimThrow; tr.Update(1500, tw, th, true);
+        tw.grenade = 0; tw.flags = 0; ++tw.throwSeq;
+        a = tr.Update(1600, tw, th, true); CHECK(a.aim);
+        a = tr.Update(1633, tw, th, false); CHECK(!a.aim && a.triggerUntil == 0);
+        a = tr.Update(1666, tw, th, true); CHECK(!a.aim && a.triggerUntil == 0);
     }
 }
 
@@ -724,7 +1092,31 @@ static void TestCameraLocatorFor() {
     }
 }
 
+static void TestAimLocatorFor() {
+    const Vec3 eye{10.f, 2.f, -30.f};
+    for (float yaw : {0.f, 1.2f, -2.9f, 3.1f}) for (float pitch : {0.f, 0.7f, -0.9f}) for (bool backwards : {false, true}) {
+        float l[8]; AimLocatorFor(eye, yaw, pitch, backwards, l);
+        const Vec3 aim{std::cos(pitch) * std::sin(yaw), std::sin(pitch), std::cos(pitch) * std::cos(yaw)};
+        const Vec3 z = LocatorZ(l + 4); const float s = backwards ? -1.f : 1.f;
+        CHECK(std::fabs(z.x * s - aim.x) < 1e-4f && std::fabs(z.y * s - aim.y) < 1e-4f && std::fabs(z.z * s - aim.z) < 1e-4f);
+        CHECK(std::fabs(l[4] * l[4] + l[5] * l[5] + l[6] * l[6] + l[7] * l[7] - 1.f) < 1e-4f);
+        CHECK(1.f - 2.f * (l[4] * l[4] + l[6] * l[6]) > 0.f);                            // not upside down
+        CHECK(std::fabs(l[0] + aim.x - eye.x) < 1e-3f && std::fabs(l[1] + aim.y - eye.y) < 1e-3f && std::fabs(l[2] + aim.z - eye.z) < 1e-3f);
+        CHECK(CameraLooks(l + 4, aim) == (backwards ? -1 : 1));
+    }
+    const float level[4] = {0, 0, 0, 1};
+    CHECK(CameraLooks(level, {1, 0, 0}) == 0);
+    CHECK(std::fabs(Slope({0, 0, 0}, {0, 1, 1}) - 0.7853982f) < 1e-5f && Slope({0, 1, 0}, {1, 0, 0}) < 0);
+}
+
 static void TestCloneSpotBroken() {
+    {   // test 13: our own position read as zero for one frame, 446 m away
+        OwnSpotGuard g; const Vec3 me{172.38f, 6.22f, -411.3f};
+        CHECK(!g.Bad(1000, me)); CHECK(g.Bad(1016, {0, 0, 0})); CHECK(!g.Bad(1033, me));
+        CHECK(g.Bad(1050, {0.f, -0.05f, 0.f})); CHECK(g.Bad(1500, {0, 0, 0})); CHECK(!g.Bad(1600, {0, 0, 0}));   // it lasts: a real place
+        CHECK(!g.Bad(1616, {1, 0, 0}));
+        CHECK(!WorldSpotUsable({-0.4f, 0.f, -1.9f}, &me));   // the same zero with the mirror's 2 m offset
+    }
     Vec3 partner{-67.6f, -6.8f, -205.0f};
     CHECK(!CloneSpotBroken({-69.0f, -6.8f, -203.5f}, partner));       // 2 m behind: fine
     CHECK(CloneSpotBroken({0.2f, -0.3f, 0.1f}, partner));              // at the world origin (10-20 07:20)
@@ -734,6 +1126,25 @@ static void TestCloneSpotBroken() {
     CHECK(!SpotSane({0.f, INFINITY, 0.f}));
     CHECK(CloneSpotBroken({-67.6f, -290.0f, -205.0f}, partner));      // falling out of the world
     CHECK(NearOrigin({0, 0, 0}) && !NearOrigin(partner));
+}
+
+static void TestWorldSpotGuard() {
+    Vec3 world{460.f, 8.f, 2.f}, origin{0.6f, 0.f, 0.1f};
+    CHECK(!WorldSpotUsable(origin, &world));
+    CHECK(WorldSpotUsable(origin, &origin));
+    CHECK(WorldSpotUsable(world, &origin));
+    CHECK(!WorldSpotUsable({-4.2e12f, 0, 0}));
+    PartnerDistanceGuard g;
+    CHECK(!g.Update(100, 459, 150));
+    CHECK(!g.Update(1161, 4, 150));
+    CHECK(!g.Update(2000, 464, 150));
+    CHECK(!g.Update(2400, 0, 150, false));
+    CHECK(!g.Update(4000, 464, 150));
+    CHECK(!g.Update(5499, 464, 150));
+    CHECK(g.Update(5500, 464, 150));
+    CHECK(g.Update(5600, 110, 150));
+    CHECK(!g.Update(5700, 4, 150));
+    CHECK(!g.Update(5800, 464, 0));
 }
 
 static void TestYawLead() {
@@ -982,6 +1393,117 @@ static void TestLossySession() {
     host.Stop(); client.Stop(); proxy.Stop();
 }
 
+// ---- native relocation (core/relocate.h) --------------------------------------------------
+// Insert-only patch simulation: a constant shift plus a few small insertions, ~1500 natives, anchors
+// with a few wrong ones. Measured over 20 seeds in 05-12: 99.5 % resolved, 0.02 % wrong at 1.5 KB
+// spacing; the asserts below keep a wide margin so a harmless change cannot make this flaky.
+static void TestRelocate() {
+    // 1) a wrong anchor (a mistaken name) is dropped; the monotone run stays
+    {
+        std::vector<RvaAnchor> a = {{0x400000, 0x403330}, {0x500000, 0x503360}, {0x600000, 0x603360},
+                                    {0x640000, 0x640000 + 0x9000}, {0x700000, 0x703390}, {0x800000, 0x803420}};
+        auto good = MonotoneAnchors(a);
+        CHECK(good.size() == 5);
+        bool hasBad = false; for (auto& g : good) if (g.oldRva == 0x640000) hasBad = true;
+        CHECK(!hasBad);
+    }
+    // 2) exactly one native in the window -> resolved; none -> unknown; two -> unknown unless one sits at an anchor's delta
+    {
+        std::vector<RvaAnchor> anchors = {{0x630000, 0x633360}, {0x650000, 0x653360}};
+        std::vector<uint32_t> starts = {0x640000 + 0x3360, 0x641000 + 0x3360};
+        auto m = ResolveNative(0x640000, anchors, starts);
+        CHECK(m && m->newRva == 0x643360 && m->candidates == 1);
+        CHECK(!ResolveNative(0x642000, anchors, starts));                      // nothing registered there
+        std::vector<uint32_t> two = {0x643360, 0x643380};                      // two inside the window
+        auto m2 = ResolveNative(0x640000, anchors, two);
+        CHECK(m2 && m2->newRva == 0x643360);                                  // the one at the anchor's exact delta wins
+        std::vector<uint32_t> amb = {0x643350, 0x643370};                      // two, neither at the anchor's delta
+        int cands = 0;
+        CHECK(!ResolveNative(0x640000, anchors, amb, 0x20, &cands) && cands == 2);
+    }
+    // 3) simulated patches
+    int ok = 0, wrong = 0, total = 0, okAll = 0, wrongAll = 0;
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
+        std::mt19937 rng(seed);
+        auto rnd = [&](uint32_t a, uint32_t b) { return a + rng() % (b - a + 1); };
+        std::vector<uint32_t> oldRva; uint32_t pos = 0x405000;
+        for (int i = 0; i < 1500; ++i) { pos += (0x30 + rnd(0, 0x60) * 0x10) & ~0xFu; oldRva.push_back(pos); }
+        std::vector<std::pair<uint32_t, uint32_t>> ins;
+        for (int i = 0; i < 5; ++i) ins.push_back({rnd(0x405000, pos), rnd(1, 6) * 0x10});
+        std::sort(ins.begin(), ins.end());
+        auto toNew = [&](uint32_t r) { uint32_t d = 0x3330; for (auto& [p, sz] : ins) if (p <= r) d += sz; return r + d; };
+        std::vector<uint32_t> starts; for (uint32_t r : oldRva) starts.push_back(toNew(r));
+        std::vector<RvaAnchor> anchors; std::vector<bool> isAnchor(oldRva.size(), false);
+        for (int i = 0; i < 40; ++i) { size_t k = rng() % oldRva.size(); if (!isAnchor[k]) { isAnchor[k] = true; anchors.push_back({oldRva[k], toNew(oldRva[k])}); } }
+        for (int i = 0; i < 2; ++i) { size_t k = rng() % oldRva.size(); if (!isAnchor[k]) { isAnchor[k] = true; anchors.push_back({oldRva[k], toNew(oldRva[k]) + rnd(0x40, 0x4000)}); } }
+        auto good = MonotoneAnchors(anchors);
+        std::vector<uint32_t> targets;
+        for (size_t i = 0; i < oldRva.size(); ++i) {
+            if (isAnchor[i]) continue;
+            targets.push_back(oldRva[i]);
+            ++total;
+            auto m = ResolveNative(oldRva[i], good, starts);
+            if (m && m->newRva == toNew(oldRva[i])) ++ok; else if (m) ++wrong;
+        }
+        // same targets with ResolveAll: each unique match narrows the next windows
+        auto all = ResolveAll(targets, good, starts);
+        for (size_t i = 0; i < all.sortedRvas.size(); ++i) {
+            if (!all.matches[i]) continue;
+            if (all.matches[i]->newRva == toNew(all.sortedRvas[i])) ++okAll; else ++wrongAll;
+        }
+    }
+    std::printf("  native relocation (simulated patches): %d of %d resolved, %d wrong; with refinement %d resolved, %d wrong\n", ok, total, wrong, okAll, wrongAll);
+    CHECK(ok * 100 >= total * 97);        // at least 97 % found
+    CHECK(wrong * 100 <= total);          // at most 1 % wrong
+    CHECK(okAll >= ok);                   // refining never finds fewer
+    CHECK(wrongAll * 100 <= total);
+}
+
+// ---- NPC stand-in weapon mirror (core/npccombat.h) -----------------------------------------------------
+static void TestNpcCombatMirror() {
+    auto W = [](uint64_t weapon, int clip, uint8_t reload = 0, uint8_t melee = 0) { CombatWire w; w.weapon = weapon; w.clip = (int16_t)clip; w.reloadSeq = reload; w.meleeSeq = melee; return w; };
+    {   // the first state only sets the baseline
+        NpcCombatMirror m; auto a = m.Update(W(0x226C, 4));
+        CHECK(!a.drawFirearm && !a.drawMelee && !a.reload);
+    }
+    {   // a firearm (clip >= 0) is drawn once, after it has been seen kStable times
+        NpcCombatMirror m; m.Update(W(0, -1));
+        int draws = 0;
+        for (int i = 0; i < 10; ++i) { auto a = m.Update(W(0x226C, 4)); draws += a.drawFirearm; CHECK(!a.drawMelee); }
+        CHECK(draws == 1);
+    }
+    {   // the clip reads -1 for a moment while they switch: no melee draw in between, the gun is drawn at the end
+        NpcCombatMirror m; m.Update(W(0, -1));
+        int firearm = 0, melee = 0;
+        for (int i = 0; i < 2; ++i) { auto a = m.Update(W(0x226C, -1)); firearm += a.drawFirearm; melee += a.drawMelee; }
+        for (int i = 0; i < 6; ++i) { auto a = m.Update(W(0x226C, 4)); firearm += a.drawFirearm; melee += a.drawMelee; }
+        CHECK(firearm == 1 && melee == 0);
+    }
+    {   // a weapon without a clip is the melee weapon; holstering does nothing; drawing it again draws it again
+        NpcCombatMirror m; m.Update(W(0x226C, 4));
+        int melee = 0, firearm = 0;
+        for (int i = 0; i < 5; ++i) { auto a = m.Update(W(0xA431, -1)); melee += a.drawMelee; firearm += a.drawFirearm; }
+        CHECK(melee == 1 && firearm == 0);
+        for (int i = 0; i < 5; ++i) { auto a = m.Update(W(0, -1)); CHECK(!a.drawFirearm && !a.drawMelee); }
+        for (int i = 0; i < 5; ++i) { auto a = m.Update(W(0xA431, -1)); melee += a.drawMelee; }
+        CHECK(melee == 2);
+    }
+    {   // reloads: one per count step, none when it stays, wrap-around counts, a jump only resyncs
+        NpcCombatMirror m; m.Update(W(0x226C, 4, 5));
+        CHECK(m.Update(W(0x226C, 4, 6)).reload);
+        CHECK(!m.Update(W(0x226C, 9, 6)).reload);
+        m.Update(W(0x226C, 4, 255));      // 6 -> 255 is a jump of 249: resync
+        CHECK(m.Update(W(0x226C, 4, 0)).reload);   // 255 -> 0 wraps: one reload
+        CHECK(!m.Update(W(0x226C, 4, 100)).reload);
+        CHECK(m.Update(W(0x226C, 4, 101)).reload);
+    }
+    {   // melee swings are counted the same way
+        NpcCombatMirror m; m.Update(W(0xA431, -1, 0, 3));
+        CHECK(m.Update(W(0xA431, -1, 0, 4)).swing);
+        CHECK(!m.Update(W(0xA431, -1, 0, 4)).swing);
+    }
+}
+
 static void TestLoopbackSession() {
     Session host, client;
     bool welcomed = false, gotState = false, gotTeleport = false, gotRequest = false;
@@ -1001,7 +1523,7 @@ static void TestLoopbackSession() {
     Session::Callbacks ccb;
     ccb.onWelcome = [&](const Welcome& w) { welcomed = w.slot == 1; };
     ccb.onTeleportTo = [&](const TeleportTo& t) { gotTeleport = t.pos.y == 2; };
-    ccb.onEnemyStates = [&](const std::vector<EnemyState>& v) { for (auto& e : v) if (e.health == 40.f && (e.flags & kEnemyDead) == (e.sid & 1)) ++gotEnemies; };
+    ccb.onEnemyStates = [&](const std::vector<EnemyState>& v, uint32_t) { for (auto& e : v) if (e.health == 40.f && (e.flags & kEnemyDead) == (e.sid & 1)) ++gotEnemies; };
     ccb.onCheckpointWritten = [&](const CheckpointEvent& e) { gotCheckpoint = e.seq == 7 && e.task == "wat-freeway-checkpoint"; };
     ccb.onCheckpointRestart = [&](uint8_t slot, const RestartEvent& e) { gotHostRestart = slot == 0 && e.reason == RestartReason::HostRestarted && e.seq == 2; };
     ccb.onPaused = [&](uint8_t slot, const PauseEvent& e) { gotPauseOnClient = slot == 0 && e.paused == 0; };
@@ -1333,11 +1855,20 @@ int main() {
     TestJumpFromState();
     TestYawLead();
     TestCloneSpotBroken();
+    TestWorldSpotGuard();
     TestCameraLocatorFor();
+    TestAimLocatorFor();
     TestGestureSync();
+    TestThrowCue();
+    TestHostMirror();
+    TestLookGuard();
+    TestCloneContext();
+    TestStoryAndRelease();
     TestCombatSync();
     TestClockSync();
     TestLossySession();
+    TestRelocate();
+    TestNpcCombatMirror();
     TestTraversalCopy();
     TestTraversalThreads();
     TestFreshHeld();

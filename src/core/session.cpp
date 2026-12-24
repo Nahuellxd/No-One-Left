@@ -27,7 +27,7 @@ void InitWinsock() {
     std::call_once(once, [] { WSADATA d; WSAStartup(MAKEWORD(2, 2), &d); });
 }
 
-SOCKET MakeUdp(uint16_t port, bool reuse, bool broadcast) {
+SOCKET MakeUdp(uint16_t port, bool reuse, bool broadcast, uint32_t local = 0) {
     InitWinsock();
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kBad) return kBad;
@@ -37,7 +37,7 @@ SOCKET MakeUdp(uint16_t port, bool reuse, bool broadcast) {
     // Stop ICMP "port unreachable" from surfacing as WSAECONNRESET on recvfrom.
     BOOL off = FALSE; DWORD ret = 0;
     WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &ret, nullptr, nullptr);
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(port);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = local; a.sin_port = htons(port);
     if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) { closesocket(s); return kBad; }
     u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
     return s;
@@ -125,6 +125,7 @@ bool Session::StartClient(const std::string& hostAddr, uint16_t port, const Hell
 }
 
 void Session::Stop() {
+    std::atomic_store(&damageOrigin_, std::shared_ptr<const uint8_t>{});
     if (role_ != Role::None && sock_ != kBad) {
         for (auto& [slot, p] : peers_) sendTo(p, Packet(MsgType::Bye, 0, 0, sessionId_, {}));
     }
@@ -174,6 +175,7 @@ Session::Peer* Session::peerBySlot(uint8_t slot) {
 
 void Session::dropPeer(uint8_t slot) {
     if (!peers_.erase(slot)) return;
+    if (role_ == Role::Client && slot == 0) std::atomic_store(&damageOrigin_, std::shared_ptr<const uint8_t>{});
     stateTick_.erase(slot);
     if (cb_.onPeerLeft) cb_.onPeerLeft(slot);
     if (role_ == Role::Client && slot == 0 && hostIp_) {
@@ -329,6 +331,7 @@ void Session::handlePacket(uint32_t ip, uint16_t port, const uint8_t* data, size
         if (localSlot_ != 0) return;
         localSlot_ = w.slot;
         sessionId_ = w.sessionId;
+        std::atomic_store(&damageOrigin_, std::make_shared<const uint8_t>(0));
         if (cb_.onWelcome) cb_.onWelcome(w);
         break;
     }
@@ -350,6 +353,12 @@ void Session::handlePacket(uint32_t ip, uint16_t port, const uint8_t* data, size
     case MsgType::Bye:
         dropPeer(fromSlot);
         break;
+    case MsgType::FlightSample: {
+        FlightWire sample;
+        if (h.flags || !connected() || !Read(r,sample)) return;
+        if (cb_.onFlightSample) cb_.onFlightSample(fromSlot,sample);
+        break;
+    }
     case MsgType::PlayerState: {
         uint8_t slot = r.u8();
         PlayerState s;
@@ -397,7 +406,9 @@ void Session::handlePacket(uint32_t ip, uint16_t port, const uint8_t* data, size
     }
     case MsgType::EnemyStates: {
         std::vector<EnemyState> v;
-        if (role_ == Role::Client && Read(r, v) && cb_.onEnemyStates) cb_.onEnemyStates(v);
+        if (!Read(r, v)) return;   // host -> partner: all of them; partner -> host: where the ones it owns stand
+        const uint32_t epoch = r.remaining() >= 4 ? r.u32() : 0;   // optional tail
+        if (cb_.onEnemyStates) cb_.onEnemyStates(v, epoch);
         break;
     }
     case MsgType::EnemyDamage: {
@@ -452,17 +463,23 @@ void Session::SendPlayerState(const PlayerState& s) {
     for (auto& [slot, p] : peers_) sendUnreliable(p, MsgType::PlayerState, w.data());
 }
 
+void Session::SendFlightSample(const FlightWire& s) {
+    if (!connected() || peers_.size()!=1 || !s.Valid()) return;
+    Writer w;Write(w,s);
+    for (auto& [slot,p]:peers_)  sendUnreliable(p,MsgType::FlightSample,w.data());
+}
+
 void Session::SendInput(const InputFrame& in) {
     if (role_ != Role::Client || !connected()) return;
     sendUnreliable(peers_[0], MsgType::Input, Body(in));
 }
 
-void Session::SendEnemyStates(const std::vector<EnemyState>& v) {
-    if (role_ != Role::Host) return;
+void Session::SendEnemyStates(const std::vector<EnemyState>& v, uint32_t epoch) {
+    if (role_ != Role::Host && !connected()) return;
     for (size_t i = 0; i < v.size(); i += kEnemiesPerPacket) {
         std::vector<EnemyState> part(v.begin() + i, v.begin() + (std::min)(v.size(), i + kEnemiesPerPacket));
-        auto b = Body(part);
-        for (auto& [slot, p] : peers_) sendUnreliable(p, MsgType::EnemyStates, b);
+        Writer w; Write(w, part); w.u32(epoch);
+        for (auto& [slot, p] : peers_) sendUnreliable(p, MsgType::EnemyStates, w.data());
     }
 }
 
@@ -489,6 +506,19 @@ void Session::SendPaused(const PauseEvent& e) {
     auto b = Body(e);
     if (role_ == Role::Host) { for (auto& [slot, p] : peers_) sendReliable(p, MsgType::Paused, b); }
     else if (connected()) sendReliable(peers_[0], MsgType::Paused, b);
+}
+
+Session::DamageOrigin Session::CaptureDamageOrigin() const {
+    DamageOrigin out;
+    out.marker_ = std::atomic_load(&damageOrigin_);
+    return out;
+}
+
+bool Session::SendEnemyDamageFrom(const DamageOrigin& origin, const EnemyDamage& d) {
+    if (!origin.marker_ || origin.marker_ != std::atomic_load(&damageOrigin_) ||
+        role_ != Role::Client || !connected()) return false;
+    SendEnemyDamage(d);
+    return true;
 }
 
 void Session::SendEnemyDamage(const EnemyDamage& d) {
@@ -534,15 +564,34 @@ std::vector<FoundHost> Session::Discover(uint32_t timeoutMs, uint16_t discoveryP
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sendto(s, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
 
+    // Windows sends a broadcast out of one network card only, usually not the VPN's. So once more from each card's own
+    // address, to everybody on that card's network (Radmin VPN, ZeroTier and the like answer to it).
+    std::vector<SOCKET> all{s};
+    INTERFACE_INFO cards[32]; DWORD got = 0;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0, cards, sizeof(cards), &got, nullptr, nullptr) == 0)
+        for (DWORD i = 0; i < got / sizeof(INTERFACE_INFO); ++i) {
+            const uint32_t ip = cards[i].iiAddress.AddressIn.sin_addr.s_addr, mask = cards[i].iiNetmask.AddressIn.sin_addr.s_addr;
+            if (!(cards[i].iiFlags & IFF_UP) || (cards[i].iiFlags & IFF_LOOPBACK) || !ip) continue;
+            SOCKET c = MakeUdp(0, false, true, ip);
+            if (c == kBad) continue;
+            all.push_back(c);
+            for (uint32_t to4 : {static_cast<uint32_t>(htonl(INADDR_BROADCAST)), ip | ~mask}) {
+                to.sin_addr.s_addr = to4;
+                sendto(c, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+            }
+        }
+
     std::set<std::string> seen;
     SteadyMs end = NowMs() + timeoutMs;
     uint8_t buf[512];
     while (NowMs() < end) {
-        fd_set rs; FD_ZERO(&rs); FD_SET(s, &rs);
+        fd_set rs; FD_ZERO(&rs); for (SOCKET c : all) FD_SET(c, &rs);
         timeval tv{0, 20000};
         if (select(0, &rs, nullptr, nullptr, &tv) <= 0) continue;
+        for (SOCKET c : all) {
+        if (!FD_ISSET(c, &rs)) continue;
         sockaddr_in from{}; int fl = sizeof(from);
-        int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        int n = recvfrom(c, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &fl);
         if (n <= 0) continue;
         Reader r(buf, static_cast<size_t>(n));
         Header h; Announce a;
@@ -552,8 +601,9 @@ std::vector<FoundHost> Session::Discover(uint32_t timeoutMs, uint16_t discoveryP
         std::string key = std::string(ip) + ":" + std::to_string(a.gamePort);
         if (!seen.insert(key).second) continue;
         found.push_back({ip, a});
+        }
     }
-    closesocket(s);
+    for (SOCKET c : all) closesocket(c);
     return found;
 }
 

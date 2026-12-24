@@ -9,11 +9,12 @@
 #include <map>
 #include <optional>
 #include "core/combatsync.h"
+#include "core/flightwire.h"
 
 namespace coop {
 
 constexpr uint16_t kMagic = 0x5443;          // "CT"
-constexpr uint16_t kProtocolVersion = 2;   // 2: shots + shotTarget (moveX/moveZ ride on the end, optional)
+constexpr uint16_t kProtocolVersion = 5;   // 5: whom a blow is for, where an enemy died; 4: PlayerState carries its clock and the line of each bullet; 3: enemies carry their place; 2: shots + shotTarget (moveX/moveZ ride on the end, optional)
 constexpr uint16_t kDefaultPort = 47820;     // game traffic
 constexpr uint16_t kDiscoveryPort = 47821;   // LAN broadcast
 constexpr size_t kMaxPacket = 1200;          // stays under typical MTU
@@ -41,9 +42,18 @@ enum class MsgType : uint8_t {
     CheckpointRestart,  // reliable, either way: host restarted / partner asks for a restart
     Paused,             // reliable, either way: pause menu opened or closed
     LogText,            // reliable, client -> host: the partner's mod log lines (debugging)
+    FlightSample,        // unreliable, optional experimental flight telemetry (never an impact)
 };
 
 struct Vec3 { float x = 0, y = 0, z = 0; };
+// A throw as the game launched it (core/throwland.h): the point it goes to, how long it takes, and which throw it is.
+struct ThrowLanding { Vec3 at; float time = 0; uint8_t n = 0; };
+// One bullet as the shooter's game sent it off (core/shotray.h): which shot (CombatWire::fireSeq), where it starts, where it goes.
+struct ShotRay { uint8_t seq = 0; Vec3 from, dir; };
+// Whom the sender's own player is fighting hand to hand or holding, and where that one stands (core/meleepair.h).
+struct MeleeFoe { uint64_t sid = 0; Vec3 pos; float yaw = 0; };
+constexpr size_t kShotRaysWire = 16;   // 25 bytes each
+bool ShotRayValid(const ShotRay& r);
 
 float Distance(const Vec3& a, const Vec3& b);
 
@@ -61,6 +71,21 @@ constexpr uint8_t kFlagReliable = 1;
 enum class CharacterId : uint8_t {
     None = 0, Ellie, Abby, Dina, Jesse, Lev, Yara, Tommy, Joel, Manny, Owen, Mel,
     Count
+};
+
+// One cursor per sender. Older LAN simulators always send zero.
+struct PlayerTickOrder {
+    bool Accept(uint32_t tick) {
+        if (!last_ && !tick) return true;
+        if (last_) {
+            const uint32_t delta = tick - *last_;
+            if (!delta || delta >= 0x80000000u) return false;
+        }
+        last_ = tick;
+        return true;
+    }
+private:
+    std::optional<uint32_t> last_;
 };
 
 struct PlayerState {
@@ -99,9 +124,21 @@ struct PlayerState {
     // same weapon and throws when the count goes up (2026-10-21).
     uint64_t weapon = 0;
     uint32_t throws = 0;
+    // The sender's own ms counter when it read its place: the other PC spaces the places by it (core/glide.h). 0 = not sent.
+    uint32_t clock = 0;
     // The sender's weapon state and combat events (core/combatsync.h): the other PC replays them on the clone
     // (aim, shots, throws, reloads, melee, weapon switches; 2026-10-21).
     CombatWire combat;
+    // Optional tail. A release sample belongs to this packet's throwSeq.
+    std::optional<ThrowView> releaseView;
+    std::optional<Vec3> storyDina;
+    // The bullets of its last shots (core/shotray.h).
+    std::vector<ShotRay> shotRays;
+    // While aiming or throwing an object: where the sender's own aim ray starts (its camera), in the world. Hers starts
+    // there too, so both rays meet the level at the same spot although she stands beside or behind.
+    std::optional<Vec3> throwFrom;
+    std::optional<MeleeFoe> meleeFoe;
+    std::optional<ThrowLanding> throwLanding;
 };
 
 // Stick for the clone's joypad slot from a wanted world direction. The engine turns a slot
@@ -145,6 +182,8 @@ inline float StickTheta(float sx, float sy, float wx, float wz) {
 // ~100 ms). Lets the other PC stop the stand-in at once instead of guessing from positions,
 // which kept it walking for most of a second after the key was let go (user, 2026-10-18).
 constexpr uint8_t kMoving = 0x10;
+constexpr uint8_t kHealing = 0x40;  // using a medkit: PlayerState.gesture is what the body plays for it, moving or not
+constexpr uint8_t kBurning = 0x80;  // fire is hurting the sender's own player
 constexpr uint8_t kJumped = 0x20;   // the sender's player started a jump in the last 300 ms (JumpDetector)
 
 // The player's state machine state (sub_14133D6B0(player, out) -> pointer to its name id; FNV-1a of the
@@ -266,9 +305,12 @@ constexpr uint32_t kWorldMeshMask = 3;
 constexpr uint32_t kWorldSection = 4;
 // Enemies are keyed by their spawner name's FNV-1a id: both PCs load the same level, and
 // the engine's script natives take that same id (M6, 2026-10-15).
-struct EnemyState { uint64_t sid = 0; float health = 0; uint8_t flags = 0; };
+// pos, yaw: where the sender's copy stands, valid with kEnemyPlaced (core/enemyplace.h).
+struct EnemyState { uint64_t sid = 0; float health = 0; uint8_t flags = 0; Vec3 pos{}; float yaw = 0; };
 constexpr uint8_t kEnemyDead = 1;     // flags bit0
 constexpr uint8_t kEnemyCombat = 2;   // flags bit1: in combat (npc-in-combat?)
+constexpr uint8_t kEnemyPartnerOwns = 4;   // flags bit2: the partner's PC decides where it stands
+constexpr uint8_t kEnemyPlaced = 8;        // flags bit3: pos and yaw are set
 // Enemy alert mirroring, edge-triggered (2026-10-19). The old rule was level-based: whenever an
 // enemy's combat state differed between the PCs, re-send every 5 s. When the other side could not
 // take the alert (on the host the partner's stand-in was the hidden companion, which the enemy
@@ -295,8 +337,12 @@ private:
 };
 
 // Partner -> host: damage dealt on the partner's PC, and/or "this enemy spotted me".
-struct EnemyDamage { uint64_t sid = 0; float amount = 0; uint8_t flags = 0; };
+// epoch: the one on the host list this report answers (core/enemyscene.h), 0 = none.
+// pos: where it died, with kReportPlaced.
+struct EnemyDamage { uint64_t sid = 0; float amount = 0; uint8_t flags = 0; uint32_t epoch = 0; Vec3 pos{}; };
+constexpr uint8_t kReportPlaced = 8;  // flags bit3: pos is set
 constexpr uint8_t kReportAlert = 1;   // flags bit0
+constexpr uint8_t kReportKilled = 4;  // flags bit2: it died on the partner's PC
 constexpr uint8_t kReportSpawned = 2; // flags bit1: alive on the partner, never listed by the host
 // M7. seq counts the sender's checkpoint writes/restarts this session; task is the host's
 // current story task name (for logs and to tell a stale event).
@@ -344,6 +390,8 @@ private:
 
 void Write(Writer& w, const Header& h);
 bool Read(Reader& r, Header& h);
+void Write(Writer& w, const FlightWire& s);
+bool Read(Reader& r, FlightWire& s);
 void Write(Writer& w, const PlayerState& s);
 void Write(Writer& w, const std::vector<EnemyState>& v);
 bool Read(Reader& r, std::vector<EnemyState>& v);
@@ -355,7 +403,7 @@ void Write(Writer& w, const RestartEvent& e);
 bool Read(Reader& r, RestartEvent& e);
 void Write(Writer& w, const PauseEvent& e);
 bool Read(Reader& r, PauseEvent& e);
-constexpr size_t kEnemiesPerPacket = 80;   // 13 bytes each, stays under kMaxPacket
+constexpr size_t kEnemiesPerPacket = 36;   // 29 bytes each, stays under kMaxPacket
 bool Read(Reader& r, PlayerState& s);
 void Write(Writer& w, const InputFrame& s);
 bool Read(Reader& r, InputFrame& s);

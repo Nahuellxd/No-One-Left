@@ -1,7 +1,12 @@
+#include "core/remembered.h"
+#include "core/hostmirror.h"
 // coop.dll: the co-op runtime. version.dll (loader.cpp) loads a shadow copy of it
 // and calls CoopStart/CoopStop, so a rebuilt coop.dll hot-reloads in the running game.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "core/clonecontext.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <share.h>
@@ -9,10 +14,12 @@
 #include <wininet.h>
 #include <cstdio>
 #include <xinput.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <random>
@@ -34,6 +41,7 @@
 #include "mod/main_thread.h"
 #include "mod/input_inject.h"
 #include "mod/overlay.h"
+#include "mod/sigscan.h"
 
 using namespace coop;
 
@@ -57,6 +65,115 @@ std::string Narrow(const std::wstring& w) {
     std::string s(n > 0 ? n - 1 : 0, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
     return s;
+}
+
+// ---- findhash <script name> (read-only) ------------------------------------------------
+// Script natives are registered by the FNV-1a id of their name, so that id sits next to the
+// native's address in the exe: in a data table (a function pointer among the neighbouring
+// qwords), or in a startup thunk (a `lea reg,[rip+fn]` shortly before the 64-bit immediate).
+// Reading those neighbours finds a native on ANY game build, without the fixed rvas of the
+// April 2025 exe. The command only logs what it finds.
+bool ScanForQword(uintptr_t from, uintptr_t to, uint64_t value, std::vector<uintptr_t>& hits, size_t maxHits) {
+    __try {
+        for (uintptr_t p = from; p + 8 <= to && hits.size() < maxHits; ++p)
+            if (*reinterpret_cast<const uint64_t*>(p) == value) hits.push_back(p);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
+
+void FindNameHash(const std::string& name) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned char c : name) { h ^= c; h *= 0x100000001b3ull; }
+    const ModuleRange m = MainModule();
+    if (!m.base || !m.size) { Log("findhash: main module not found"); return; }
+    const uintptr_t lo = m.base, hi = m.base + m.size;
+    auto where = [&](uint64_t v) -> std::string {
+        char b[64] = {};
+        if (v >= m.text && v < m.text + m.textSize) snprintf(b, sizeof(b), "code +0x%llx", static_cast<unsigned long long>(v - m.base));
+        else if (v >= lo && v < hi) snprintf(b, sizeof(b), "image +0x%llx", static_cast<unsigned long long>(v - m.base));
+        return b;
+    };
+    std::vector<uintptr_t> hits;
+    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    for (uintptr_t a = lo; a < hi && hits.size() < 12;) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi))) break;
+        const uintptr_t rb = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t re = rb + mbi.RegionSize;
+        if (re <= a) break;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & readable) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            ScanForQword((std::max)(a, rb), (std::min)(re, hi), h, hits, 12);
+        a = re;
+    }
+    Log("findhash %s: id %016llx, %zu hit(s) in the exe image", name.c_str(), static_cast<unsigned long long>(h), hits.size());
+    for (uintptr_t at : hits) {
+        const bool code = at >= m.text && at < m.text + m.textSize;
+        Log("  hit +0x%llx (%s)", static_cast<unsigned long long>(at - m.base), code ? "in code" : "in data");
+        if (code) {
+            uint8_t buf[72] = {};   // 64 bytes before the hit, then the hit's first 8
+            if (!SafeRead(at - 64, buf, sizeof(buf))) { Log("    (unreadable)"); continue; }
+            for (int o = 0; o < 72; o += 16) {
+                char hex[64] = {}; int n = 0;
+                for (int k = 0; k < 16 && o + k < 72; ++k) n += snprintf(hex + n, sizeof(hex) - n, "%02x ", buf[o + k]);
+                Log("    bytes hit%+d: %s", o - 64, hex);
+            }
+            for (int i = 0; i + 7 <= 64; ++i) {   // lea reg,[rip+disp32] (REX.W 8D, mod=00 rm=101)
+                if ((buf[i] == 0x48 || buf[i] == 0x4C) && buf[i + 1] == 0x8D && (buf[i + 2] & 0xC7) == 0x05) {
+                    int32_t d = 0; std::memcpy(&d, buf + i + 3, 4);
+                    const uintptr_t tgt = (at - 64) + i + 7 + static_cast<intptr_t>(d);
+                    Log("    lea at hit%+d -> %s", i - 64, where(tgt).c_str());
+                }
+            }
+        } else {
+            for (int k = -6; k <= 6; ++k) {
+                uint64_t v = 0;
+                if (!SafeRead(at + k * 8, &v, 8)) continue;
+                std::string w = where(v);
+                Log("    [%+d] %016llx %s%s", k, static_cast<unsigned long long>(v), w.c_str(), k == 0 ? "   <-- the id" : "");
+            }
+        }
+    }
+}
+
+// Is something listening on host:port? Answers within timeoutMs: a plain connect() to an address that does not
+// answer waits ~21 s (Windows' default SYN retries), and the caller is the thread that sends the heartbeats.
+bool TcpPortOpen(const std::string& host, unsigned short port, int timeoutMs) {
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    bool ok = false;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        u_long nonBlocking = 1; ioctlsocket(s, FIONBIO, &nonBlocking);
+        sockaddr_in a = {}; a.sin_family = AF_INET; a.sin_port = htons(port);
+        if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1) {
+            connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));   // WSAEWOULDBLOCK is expected
+            fd_set w; FD_ZERO(&w); FD_SET(s, &w);
+            timeval tv; tv.tv_sec = timeoutMs / 1000; tv.tv_usec = (timeoutMs % 1000) * 1000;
+            if (select(static_cast<int>(s) + 1, nullptr, &w, nullptr, &tv) == 1) {
+                int err = 0; int len = sizeof(err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0) ok = true;
+            }
+        }
+        closesocket(s);
+    }
+    WSACleanup();
+    return ok;
+}
+
+// "findhash <script name>". Handled here, not as one more `else if` in the command chain below:
+// MSVC stops at 128 nested blocks (error C1061) and that chain is already at the limit.
+bool HandleFindHash(const std::string& line) {
+    if (line == "relocall") { RelocReport(); return true; }
+    if (line == "findinvoke") { FindNativeInvoke(); return true; }
+    if (line.rfind("hasnative ", 0) == 0) {   // hasnative name [name ...]: is each script native registered, and where
+        std::istringstream in(line.substr(10));
+        std::vector<std::string> names; std::string w;
+        while (in >> w) names.push_back(w);
+        LogNativesByName(names);
+        return true;
+    }   // log only: where NativeObject::Invoke would be
+    if (line.rfind("findhash ", 0) != 0) return false;
+    FindNameHash(Trim(line.substr(9)));
+    return true;
 }
 
 std::wstring Wide(const std::string& s) {
@@ -119,7 +236,7 @@ void SetSelfPuppetMarker(const std::wstring& dir, bool on) {
 static bool HandleToggle(const std::string& line, GameBridge& b) {
     struct T { const char* name; bool GameBridge::* flag; };
     static const T kToggles[] = {
-        {"camanswer", &GameBridge::cloneCameraAnswer_}, {"traversal", &GameBridge::cloneTraversal_},
+        {"camanswer", &GameBridge::cloneCameraAnswer_}, {"aimcamera", &GameBridge::cloneAimCamera_}, {"traversal", &GameBridge::cloneTraversal_},
         {"standturn", &GameBridge::cloneStandTurn_}, {"animlog", &GameBridge::cloneAnimLog_},
         {"facetrace", &GameBridge::faceTrace_}, {"gesturesync", &GameBridge::cloneGestureSync_},
         {"gesturelog", &GameBridge::gestureLog_}, {"lookanswer", &GameBridge::cloneLookAnswer_},
@@ -127,6 +244,24 @@ static bool HandleToggle(const std::string& line, GameBridge& b) {
         {"combatlog", &GameBridge::combatLog_}, {"weaponactions", &GameBridge::cloneWeaponActions_},
         {"strafeforce", &GameBridge::cloneStrafeForce_}, {"strafewrite", &GameBridge::cloneStrafeWrite_}, {"aimhold", &GameBridge::cloneAimHold_}, {"aimturn", &GameBridge::cloneAimTurn_}, {"aimstick", &GameBridge::cloneAimStick_},
     };
+    if (line == "bagphaseonce") {
+        if (b.gestureLog_) b.bagPhaseOnceRequested_.store(true);
+        else Log("bagphaseonce: existing gesturelog must first be on; no sampling was enabled");
+        return true;
+    }
+    if (line == "bagvisual on" || line == "bagvisual off") { b.SetBagVisual(line == "bagvisual on"); return true; }
+    if (line == "prueba") {   // everything one short solo run can settle (docs/AVANCE-2026-12-22-mochila-golpes-lanzables.md)
+        Log("prueba: begin, coop.dll built %s %s", __DATE__, __TIME__);
+        b.logPadBits_ = true;                            // which button opens our own bag
+        FaultWatchStart();
+        ThrowProbe(true);
+        b.StartFieldCheck();
+        b.SetBagVisual(true);
+        b.cloneAimCamera_ = b.aimDiag_ = true;
+        OverlayNotify(L"Prueba en marcha. Cerrá la consola (F8) y seguí los pasos.");
+        return true;
+    }
+    if (line == "nativecode") { LogNativeCode(b.PlayerProcess(0)); return true; }
     if (line == "facepartner") { b.QueueFacePartner(); return true; }
     if (line == "collisiontest") { b.StartCollisionTest(); return true; }
     if (line == "clonerespawn") { b.QueueKillClone(); b.cloneRespawnReq_ = true; Log("clonerespawn: player 1 removed, spawning her again (debug)"); return true; }
@@ -142,29 +277,74 @@ static CombatRules g_combatRules;
 static bool HandleCombatCommand(const std::string& line) {
     if (line != "combat" && line.rfind("combat ", 0) != 0) return false;
     struct R { const char* name; bool CombatRules::* flag; };
-    static const R kRules[] = {{"friendlyfire", &CombatRules::friendlyFire}, {"clonetakes", &CombatRules::cloneTakesDamage}, {"clonedeals", &CombatRules::cloneDealsDamage}};
+    static const R kRules[] = {{"friendlyfire", &CombatRules::friendlyFire}, {"clonetakes", &CombatRules::cloneTakesDamage}, {"clonedeals", &CombatRules::cloneDealsDamage},
+        {"showhits", &CombatRules::mirrorEnemyHits}, {"flames", &CombatRules::friendlyFlames}};
     for (const auto& r : kRules) {
         std::string n = std::string("combat ") + r.name;
         if (line == n + " on" || line == n + " off") { g_combatRules.*(r.flag) = line == n + " on"; SetCombatRules(g_combatRules); }
     }
     if (line == "combat log all") SetAttackLogAll(true);
     if (line == "combat log players") SetAttackLogAll(false);
-    uint32_t c[4]; AttackCounts(c);
+    uint32_t c[6]; AttackCounts(c);
+    Log("combat: the other player's hits shown on enemies %s (%u), their fire burns us %s, clone burnt %u", g_combatRules.mirrorEnemyHits ? "on" : "off", c[4], g_combatRules.friendlyFlames ? "on" : "off", c[5]);
     Log("combat: friendly fire %s, clone takes damage %s, clone deals damage %s; attacks allowed %u, dropped: clone hit %u, friendly fire %u, clone's hits %u",
         g_combatRules.friendlyFire ? "on" : "off", g_combatRules.cloneTakesDamage ? "on" : "off", g_combatRules.cloneDealsDamage ? "on" : "off", c[0], c[1], c[2], c[3]);
     return true;
+}
+
+// The player's name and the host's address, kept beside the game instead of in the mod's folder (core/remembered.h).
+std::string SlurpFile(const std::wstring& path) {
+    std::string text;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) { char b[4096]; size_t n; while (text.size() < 65536 && (n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n); fclose(f); }
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
+    return text;
+}
+const wchar_t* kPlayerDataFile = L"tlou2-coop-mis-datos.ini";
+void SavePlayerData(const std::wstring& dir, const PlayerData& d) {
+    const std::string text = PlayerDataText(d);
+    if (SlurpFile(dir + kPlayerDataFile) == text) return;
+    bool ok = false;
+    if (FILE* f = _wfopen((dir + kPlayerDataFile).c_str(), L"wb")) { ok = fwrite(text.data(), 1, text.size(), f) == text.size(); fclose(f); }
+    Log("settings: name and host address %s in tlou2-coop-mis-datos.ini", ok ? "remembered" : "could NOT be written");
+}
+PlayerData LoadPlayerData(const std::wstring& dir, Ini& cfg) {
+    const bool client = Lower(cfg.get("session", "Mode", "host")) == "client";
+    std::vector<OldFolder> old;
+    WIN32_FIND_DATAW fd;
+    if (HANDLE h = FindFirstFileW((dir + L"tlou2-coop*").c_str(), &fd); h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !_wcsicmp(fd.cFileName, L"tlou2-coop") || old.size() >= 32) continue;
+            const std::wstring ini = dir + fd.cFileName + L"\\coop.ini";
+            WIN32_FILE_ATTRIBUTE_DATA a{};
+            if (!GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &a)) continue;
+            Ini o; o.LoadText(SlurpFile(ini));
+            old.push_back({o.get("session", "Mode", "host"), o.get("session", "PlayerName"), o.get("session", "HostAddress"),
+                           (static_cast<uint64_t>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime});
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    const PlayerData saved = ParsePlayerData(SlurpFile(dir + kPlayerDataFile));
+    PlayerData d = ChoosePlayerData(client, {cfg.get("session", "PlayerName"), cfg.get("session", "HostAddress")}, saved, old);
+    cfg.set("session", "playername", d.name);
+    if (client) cfg.set("session", "hostaddress", d.host);
+    return d;
 }
 
 void CoopMain() {
     const std::wstring dir = ModDir();
     Ini cfg, rosterIni, offsets;
     cfg.LoadFile(Narrow(dir + L"tlou2-coop\\coop.ini"));
+    const std::string shippedHost = cfg.get("session", "HostAddress");
+    PlayerData mine = LoadPlayerData(dir, cfg);
     rosterIni.LoadFile(Narrow(dir + L"tlou2-coop\\roster.ini"));
     offsets.LoadFile(Narrow(dir + L"tlou2-coop\\offsets.ini"));
     LogOpen(dir + Wide(cfg.get("debug", "LogFile", "tlou2-coop.log")));
     LogCapture(Lower(cfg.get("session", "Mode", "host")) == "client" && cfg.getBool("debug", "SendLogToHost", true));
     Log("TLOU2 Co-op starting. Mode=%s, build %s %s", cfg.get("session", "Mode", "host").c_str(), __DATE__, __TIME__);
 
+    SavePlayerData(dir, mine);
+    if (Lower(cfg.get("session", "Mode", "host")) == "client")
+        Log("settings: host address %s", mine.host.empty() ? "not known yet, looking for the host" : shippedHost.empty() ? "remembered from before" : "from coop.ini");
     Roster roster; roster.Load(rosterIni);
     // Look package lists, generated by tools/looks.py from characters.bin.
     Ini looksIni;
@@ -224,16 +404,30 @@ void CoopMain() {
     const bool isHost = Lower(cfg.get("session", "Mode", "host")) != "client";
     const uint16_t port = static_cast<uint16_t>(cfg.getInt("session", "Port", kDefaultPort));
     CharacterId wanted = CharacterFromName(cfg.get("character", "Character", "random"));
-    CharacterId myCharacter = CharacterId::None;
+    CharacterId myCharacter = isHost ? CharacterId::Ellie : CharacterId::None;
+    const bool rcIdentity = cfg.getBool("clone", "StrictIdentity", true);
+    auto chapterPartner = [&](const std::string& pack) {
+        const auto* rule = roster.chapter(pack);
+        if (rule && !rule->companions.empty() && rule->companions.front() != CharacterId::Ellie) return rule->companions.front();
+        return CharacterId::Dina;
+    };
     // Remote body: an NPC wearing the other player's look, driven by their positions.
     // [body] Auto = client (the partner's PC shows the host this way), always, or off.
     std::string bodyAuto = Lower(cfg.get("body", "Auto", "client"));
+    const bool directDina = rcIdentity || cfg.getBool("clone", "ExperimentalDirectDina", false);
+    const bool dinaIsolation = directDina && cfg.getBool("clone", "DinaIsolation", true);
+    bool dinaAttempted = false, dinaSeen = false, dinaBaseline = false;
+    ULONGLONG dinaStarted = 0, dinaReport = 0;
+    Log("P2.3: direct Dina experiment %s", directDina ? "on" : "off");
+    const bool diagnosticSpawnLookOnly = cfg.getBool("clone", "DiagnosticSpawnLookOnly", false);
+    if (diagnosticSpawnLookOnly) Log("diagnostic: clone spawn look only (no automatic redress)");
     const bool cloneOnAtStart = cfg.getBool("clone", "Enabled", true);   // clone mode: no NPC stand-in bodies
     std::string bodyLook = cfg.get("body", "HostLook", "ellie-seattle");
     ULONGLONG bodyCheckAt = 0;
     // M6: enemy health/death follows the host ([sync] Enemies).
     bool syncEnemies = cfg.getBool("sync", "Enemies", true);
     ULONGLONG enemySnapAt = 0;
+    ULONGLONG enemyJumpAt = 0;   // our last section jump; a jump that failed must not mark a later task change
     // M7 (log-only for now): checkpoint writes/restarts and pause are sent to the other side,
     // which only logs them and shows a note. Acting on them (partner restart, game-clock
     // pause) waits for an in-game test with the user.
@@ -257,6 +451,13 @@ void CoopMain() {
     const bool cloneSpawnWaitTask = cfg.getBool("clone", "SpawnWaitTask", true);   // also wait SpawnQuietSeconds after the last story task change
     bridge.cloneStanceSync_ = cfg.getBool("clone", "StanceSync", true);
     bridge.cloneCatchUp_ = cfg.getBool("clone", "CatchUp", true);
+    bridge.cloneSmooth_ = cfg.getBool("clone", "Smooth", true);   // core/glide.h
+    bridge.track_.delayMs = static_cast<unsigned>(std::clamp(cfg.getFloat("clone", "SmoothDelay", 100.f), 0.f, 400.f));
+    bridge.snapRule_.farMetres = std::clamp(cfg.getFloat("clone", "SmoothFar", 25.f), 25.f, 100.f);   // at least 25: a coop.ini kept from v4 still says 8
+    bridge.cloneSprint_ = cfg.getBool("clone", "Sprint", true);   // core/sprintfollow.h
+    bridge.cloneDoors_ = cfg.getBool("clone", "Doors", true);     // core/doorsync.h
+    SetExactShots(cfg.getBool("clone", "ExactShots", true));      // core/shotray.h
+    const unsigned sendEveryMs = static_cast<unsigned>(std::clamp(cfg.getFloat("network", "StateEveryMs", 30.f), 15.f, 200.f));
     bridge.cloneCatchUpSprint_ = cfg.getBool("clone", "CatchUpSprint", false);
     bridge.cloneStandTurn_ = cfg.getBool("clone", "StandTurn", true);
     bridge.cloneTraversal_ = cfg.getBool("clone", "Traversal", false);
@@ -264,6 +465,9 @@ void CoopMain() {
     bridge.cloneKickJumpProbes_ = cfg.getBool("clone", "KickJumpProbes", true);
     bridge.cloneFaceLead_ = cfg.getFloat("clone", "FaceLead", 0.15f);
     bridge.cloneGestureSync_ = cfg.getBool("clone", "GestureSync", true);
+    if (cfg.getBool("clone", "BagVisual", true)) bridge.SetBagVisual(true);   // core/bagmotion.h
+    bridge.cloneAimCamera_ = cfg.getBool("clone", "AimCamera", true);   // her aim pose follows theirs up and down (AimLocatorFor)
+    if (cfg.getBool("debug", "FaultWatch", false)) FaultWatchStart();   // note faults in the log; `prueba` turns it on too
     bridge.cloneCombat_ = cfg.getBool("clone", "Combat", true);   // core/combatsync.h: the partner's aim, shots, reloads, throws on the clone
     { auto f = cfg.get("clone", "CombatFire", "auto"), m = cfg.get("clone", "CombatAim", "auto");
       bridge.combatFireMode_ = f == "pad" ? 1 : f == "engine" ? 2 : 0; bridge.combatAimMode_ = m == "write" ? 1 : m == "pad" ? 2 : 0; }
@@ -271,7 +475,10 @@ void CoopMain() {
     g_combatRules.friendlyFire = cfg.getBool("combat", "FriendlyFire", false);
     g_combatRules.cloneTakesDamage = cfg.getBool("combat", "CloneTakesDamage", false);
     g_combatRules.cloneDealsDamage = cfg.getBool("combat", "CloneDealsDamage", false);
+    g_combatRules.mirrorEnemyHits = cfg.getBool("combat", "ShowPartnerHits", true);
+    g_combatRules.friendlyFlames = cfg.getBool("combat", "FriendlyFlames", true);
     SetCombatRules(g_combatRules);
+    bridge.enemyPlaces_ = cfg.getBool("sync", "EnemyPositions", true);
     {   // [clone] FaceForce = stored | globals (on, true) | off (false, no): core/faceforce.h
         auto ffm = ParseFaceForce(cfg.get("clone", "FaceForce", "stored"));
         bridge.cloneFaceForce_ = ffm.force; bridge.cloneFaceStored_ = ffm.stored;
@@ -301,16 +508,19 @@ void CoopMain() {
     bool pendingCompanionOff = false;
 
     std::map<uint8_t, PlayerState> remote;
+    std::map<uint8_t, PlayerTickOrder> stateOrder;
     std::optional<Objective> objective;
     TeleportController teleporter(tc);
     TransitionGate gate(tc);
 
     // Section sync (core/sections.h): the partner's story section and this PC's saved exploration.
     Section partnerSection, mySection;
+    const auto storyMode = Lower(cfg.get("sync", "StoryDina", "log"));
+    ULONGLONG nextStory = 0;
     ExploredLog explored;
     {   // chapter story order = roster.ini's [chapter.*] order
         std::vector<std::string> order;
-        std::ifstream rf(dir + L"tlou2-coop\\roster.ini");
+        std::ifstream rf((dir + L"tlou2-coop\\roster.ini").c_str());
         for (std::string line; std::getline(rf, line);) if (line.rfind("[chapter.", 0) == 0 && line.find(']') != std::string::npos) order.push_back(Lower(line.substr(9, line.find(']') - 9)));
         explored.SetChapterOrder(order);
         explored.Load(Narrow(dir + L"tlou2-coop\\explored.txt"));
@@ -329,7 +539,150 @@ void CoopMain() {
     bool sectionJumped = false;          // our jump respawns our player: dress her again once the new task is in
     unsigned long long selfRedressAt = 0;
     Session::Callbacks cb;
+    HostMirror mirror;
+    bool mirrorKey = false;
+    bool throwIdActive = false;
+    unsigned throwIdMark = 0;
+    ULONGLONG throwIdStarted = 0;
+    std::string throwIdTask;
+    auto stopThrowId = [&](const char* why) {
+        if (!throwIdActive) return;
+        throwIdActive = false;
+        ThrowIdDrain(true);
+        Log("throwid: stopped reason=%s", why);
+        OverlayThrowFeedback(ThrowMode::Off,L"Captura detenida. El resultado queda en tlou2-coop.log.");
+    };
+    bool flightActive=false, probeActive=false;
+    ULONGLONG probeRetry=0, probeSeen=0;
+    uint64_t flightSection=0;
+    ULONGLONG nextFlightSend=0;
+    uint32_t flightShown=0,flightSent=0;
+    FlightInbox flightInbox;
+    ULONGLONG lastBag=0;
+    ThrowImpactFinder partnerImpact;   // partner's throw from its flight samples; the clone's is measured here
+    ThrowImpactPair impactPair;
+    const auto impactGap=[](const char* whose,const ThrowImpact& i,std::optional<float> gap) {
+        Log("throwsync: %s first contact %.3f,%.3f,%.3f at %u ms (paths meet within %.2f m)",whose,i.p.x,i.p.y,i.p.z,i.atMs,i.error);
+        if (gap) Log("throwsync: RESULT the two landed %.2f m apart",*gap);
+    };
+    auto sectionForFlight=[&] { return FlightSection(bridge.CurrentChapterWorld(),bridge.CurrentTask()); };
+    auto stopFlight=[&](const char* why) {
+        if (!flightActive) return;
+        flightActive=false;
+        ThrowIdDrain(true);
+        flightSection=0;
+        OverlaySetFlight(L"");
+        Log("flightsync: off (%s)",why);
+        OverlayThrowFeedback(ThrowMode::Off,L"FlightSync apagado.");
+    };
+    const auto throwMode=[&]{
+        return throwIdActive?ThrowMode::Capture:flightActive?ThrowMode::Flight:ThrowMode::Off;
+    };
+    auto handleThrowAction=[&](ThrowAction a,ULONGLONG now) {
+        if (!ThrowActionEnabled(throwMode(),a)) return;
+        if (const auto* label=ThrowActionMark(a)) {
+            ThrowIdDrain(false);
+            Log("throwid: mark=%u label=%s at_ms=%llu",++throwIdMark,label,(unsigned long long)GetTickCount64());
+            const wchar_t* visual=a==ThrowAction::Wall?L"Pared marcada.":a==ThrowAction::Open?L"Espacio abierto marcado.":L"Marca registrada.";
+            OverlayThrowFeedback(ThrowMode::Capture,visual);
+            return;
+        }
+        switch(a) {
+        case ThrowAction::Start: {
+            const auto task=bridge.CurrentTask();
+            if (!isHost || session.peerCount() || mirror.enabled || task.empty() || !bridge.HasPlayer(0)) {
+                Log("throwid: refused; load story as host, no peers or mirror, then try again");
+                OverlayThrowFeedback(ThrowMode::Off,L"Entrá a Historia como host solo y apagá F7.");
+            } else if (!ThrowIdBegin()) {
+                Log("throwid: unavailable; ThrowMotion needs verified 687DF976 launch, update and motion signatures");
+                OverlayThrowFeedback(ThrowMode::Off,L"Captura no disponible en esta versión. Revisá el log.");
+            } else {
+                throwIdActive=true;
+                throwIdTask=task;
+                throwIdMark=0;
+                throwIdStarted=now;
+                Log("throwid: begin probe=ThrowMotion task='%s'; 5 min max; native motion fields; contact unverified",task.c_str());
+                OverlayThrowFeedback(ThrowMode::Capture,L"Captura activa. Marcá el tipo de tiro antes de lanzar.");
+            }
+            break;
+        }
+        case ThrowAction::Finish:
+            stopThrowId("command");
+            ThrowRoutineReport(ThrowReport::Step);
+            OverlayThrowFeedback(ThrowMode::Off,L"Prueba finalizada. Compartí tlou2-coop.log.");
+            break;
+        case ThrowAction::FlightOn: {
+            const auto section=sectionForFlight();
+            if (!session.connected() || session.peerCount()!=1 || mirror.enabled || !section ||
+                !bridge.HasPlayer(0) || bridge.IsPaused().value_or(true)) {
+                Log("flightsync: refused; connect two PCs in the same loaded Story section; disable F7 and throwid capture");
+                OverlayThrowFeedback(ThrowMode::Off,L"FlightSync requiere dos PC conectadas en Historia y sin pausa.");
+            } else if (!ThrowIdBegin(true)) {
+                Log("flightsync: refused; unsupported launch or event signatures");
+                OverlayThrowFeedback(ThrowMode::Off,L"FlightSync no disponible en esta versión. Revisá el log.");
+            } else {
+                partnerImpact={};impactPair.Reset();flightActive=true;flightSection=section;nextFlightSend=0;flightShown=0;flightSent=0;
+                Log("flightsync: on; remote HUD only, no impact or game object replay");
+                OverlaySetFlight(L"FlightSync activo | esperando lanzamiento remoto");
+                OverlayThrowFeedback(ThrowMode::Flight,L"FlightSync activo. Solo muestra el vuelo, no el choque.");
+            }
+            break;
+        }
+        case ThrowAction::FlightOff: stopFlight("command"); break;
+        case ThrowAction::Path: case ThrowAction::Candidate:
+            if (!isHost || session.peerCount() || mirror.enabled) {
+                Log("throwpath: refused; use solo host with mirror and throwid capture off");
+                OverlayThrowFeedback(ThrowMode::Off,L"El informe requiere Historia como host solo y sin F7.");
+            } else {
+                ThrowRoutineReport(a==ThrowAction::Candidate?ThrowReport::Candidate:ThrowReport::Path);
+                OverlayThrowFeedback(ThrowMode::Off,L"Revisá el resultado del informe en tlou2-coop.log.");
+            }
+            break;
+        default:break;
+        }
+    };
+    ULONGLONG pendingPanelFlightUntil=0;
+    std::string mirrorStatus;
+    auto reportMirror = [&](std::string msg) {
+        if (mirrorStatus == msg) return;
+        mirrorStatus = msg;
+        Log("mirror: %s (task '%s')", msg.c_str(), bridge.CurrentTask().c_str());
+        OverlayNotify(Wide("Espejo - " + msg));
+        if (FILE* f = _wfopen((dir + L"tlou2-coop\\espejo-estado.txt").c_str(), L"wb")) {
+            fprintf(f, "%s\r\nTarea: %s\r\n", msg.c_str(), bridge.CurrentTask().c_str());
+            fclose(f);
+        }
+    };
+    auto feedClone = [&](const PlayerState& s, bool validSpot) {
+        bridge.SetCloneMove(s.moveX, s.moveZ, s.padHeld, validSpot ? &s.pos : nullptr, s.yaw, (s.flags & kMoving) != 0, s.stance, s.aimYaw, s.aimPitch, s.flags, s.state, s.clock);
+        PartnerShotRays().Add(GetTickCount64(), s.shotRays);
+        bridge.SetCloneWeapon(s.weapon, s.throws, s.state, (s.combat.flags & kCombatAimThrow) != 0);
+        bridge.SetCloneGesture(s.gesture, (s.flags & kHealing) != 0);
+        SetCloneBurning((s.flags & kBurning) != 0);
+        bridge.OnBagPeerState(s.state, s.stance);
+        bridge.SetCloneCombat(s.combat, s.releaseView.value_or(ThrowView{s.aimYaw, s.aimPitch}), s.throwFrom);
+        bridge.SetCloneFoe(s.meleeFoe, s.state);
+        if (s.throwLanding) SetPartnerLanding(*s.throwLanding);
+    };
+    auto stopMirror = [&](const char* reason) {
+        if (!mirror.enabled && !mirror.deadline) return;
+        bool active = mirror.enabled;
+        mirror.Stop();
+        reportMirror(std::string("Apagado - ") + reason);
+        if (!active) return;
+        bridge.mirrorActive_ = false;
+        bridge.quickThrowSolo_ = false;
+        bridge.peerPositionAt_ = 0;
+        bridge.ResetCloneSource();
+        Log("mirror: off (%s)", reason);
+    };
     cb.onPeerJoined = [&](uint8_t slot, const Hello& h) {
+        stopFlight("peer changed");
+        flightInbox.Reset();
+        bridge.EnableBagReceiver(true);
+        bridge.NewEnemyPeers();
+        stopThrowId("real player joined");
+        stopMirror("real player joined");
         Log("player %u joined: %s", slot, h.playerName.c_str());
         resendMask = true; lastSectionSend = 0;
         OverlayNotify(Wide(h.playerName) + L" joined");
@@ -337,8 +690,16 @@ void CoopMain() {
         if (objective) session.SendObjective(*objective);
     };
     cb.onPeerLeft = [&](uint8_t slot) {
+        stopFlight("peer left");
+        flightInbox.Reset();
         Log("player %u left", slot);
         remote.erase(slot);
+        bridge.peerPositionAt_ = 0;
+        bridge.EnableBagReceiver(false);
+        if (isHost) bridge.NewEnemyPeers();
+        else bridge.NewEnemyScene("the host left", false);
+        bridge.CancelLookSwap();
+        stateOrder.erase(slot);
         partnerSection = {};
         bridge.ReleasePuppet();
         gate.ForgetPlayer(slot);
@@ -353,7 +714,7 @@ void CoopMain() {
     auto setupPartner = [&](const std::string& pack, bool keep = false) {
         setupPack = pack;
         if (!keep || myCharacter == CharacterId::None) {
-            myCharacter = roster.AssignForSlot(pack, mySlot, wanted, rng);
+            myCharacter = rcIdentity ? chapterPartner(pack) : roster.AssignForSlot(pack, mySlot, wanted, rng);
             session.SendCharacterSelect(myCharacter);
         }
         Log("partner setup: slot %u, character %s (chapter '%s')%s", mySlot, CharacterName(myCharacter), pack.c_str(), keep ? ", dressed again after a section jump" : "");
@@ -362,16 +723,23 @@ void CoopMain() {
             bool companion = rule && mySlot >= 1 && mySlot <= rule->companions.size();
             const CharacterInfo* info = roster.character(myCharacter);
             pendingLook = info ? info->LookFor(Lower(pack)) : std::string();
-            pendingCompanionOff = companion;
+            pendingCompanionOff = companion && !rcIdentity;
             // The host's character speaks from the body that stands in for the host.
             bridge.hostSpeakers_ = {"player"};
             if (rule && rule->protagonist != CharacterId::None) bridge.hostSpeakers_.push_back(CharacterName(rule->protagonist));
-            Log("autolook: look '%s'%s", pendingLook.c_str(), companion ? ", story companion off" : "");
+            Log("autolook: look '%s'%s", pendingLook.c_str(), pendingCompanionOff ? ", story companion off" : "");
         }
         OverlayNotify(L"You are " + Wide(CharacterName(myCharacter)));
     };
     auto inChapter = [](const std::string& pack) { return !pack.empty() && pack != "world-game-start"; };
     cb.onWelcome = [&](const Welcome& w) {
+        flightInbox.Reset();
+        stateOrder.clear();
+        remote.clear();
+        bridge.peerPositionAt_ = 0;
+        bridge.EnableBagReceiver(true);
+        bridge.ForgetHostEnemyEpoch();
+        bridge.NewEnemyScene("joined", false);
         mySlot = w.slot;
         resendMask = true; lastSectionSend = 0;
         auto pack = bridge.CurrentWorldPack();
@@ -390,17 +758,55 @@ void CoopMain() {
     ULONGLONG rejoinAt = 0;
     cb.onRejected = [&](const std::string& why) { Log("rejected: %s (trying again in 5 s)", why.c_str()); OverlayNotify(L"Could not join: " + Wide(why)); rejoinAt = GetTickCount64() + 5000; };
     cb.onPlayerState = [&](uint8_t slot, const PlayerState& s) {
-        remote[slot] = s;
-        if (isHost) gate.ReportPosition(slot, s.pos);
+        if (!stateOrder[slot].Accept(s.tick)) return;
+        auto previous = remote.find(slot);
+        const Vec3* reference = previous != remote.end() ? &previous->second.pos : nullptr;
+        bool validSpot = WorldSpotUsable(s.pos, reference) && std::isfinite(s.yaw);
+        if (validSpot) {
+            remote[slot] = s;
+            if (slot == (isHost ? 1 : 0)) bridge.peerPositionAt_ = GetTickCount64();
+            if (isHost) gate.ReportPosition(slot, s.pos);
+        } else if (previous != remote.end()) {
+            // Keep the last world transform, but retain current action/state data.
+            Vec3 pos = previous->second.pos;
+            float yaw = previous->second.yaw;
+            previous->second = s;
+            previous->second.pos = pos;
+            previous->second.yaw = yaw;
+        }
+        if (!validSpot) {
+            static ULONGLONG lastRejectedSpot = 0;
+            auto t = GetTickCount64();
+            if (t - lastRejectedSpot >= 2000) { lastRejectedSpot = t; Log("worldspot: rejected peer %u transform (%g %g %g); retaining last world spot", slot, s.pos.x, s.pos.y, s.pos.z); }
+        }
         if (!cloneOnAtStart && !bridge.cloneDrive_ && (bodyAuto == "always" || (bodyAuto == "client" && !isHost && slot == 0)) && GetTickCount64() - bodyCheckAt > 3000) {
             bodyCheckAt = GetTickCount64();
             bridge.QueueAutoBody(bodyLook);
         }
-        bridge.SetCloneMove(s.moveX, s.moveZ, s.padHeld, &s.pos, s.yaw, (s.flags & kMoving) != 0, s.stance, s.aimYaw, s.aimPitch, s.flags, s.state);
-        bridge.SetCloneWeapon(s.weapon, s.throws, s.state);
-        bridge.SetCloneGesture(s.gesture);
-        bridge.SetCloneCombat(s.combat);
-        if (!cloneOnAtStart && !bridge.cloneDrive_) bridge.DrivePuppet(slot, s);   // clone mode never puppets the story companion
+        feedClone(s, validSpot);
+        if (!isHost && slot == 0 && bridge.storyActive_ && s.storyDina && validSpot && !(s.flags & 12) &&
+            WorldSpotUsable(*s.storyDina, &s.pos) && Distance(s.pos, *s.storyDina) <= 25)
+            bridge.QueueStoryDina(s.storyDina, storyMode == "correct");
+
+        if (validSpot && !cloneOnAtStart && !bridge.cloneDrive_) bridge.DrivePuppet(slot, s);   // clone mode never puppets the story companion
+    };
+    cb.onFlightSample=[&](uint8_t slot,const FlightWire& f) {
+        if (!flightActive || slot!=(isHost?1:0) || session.peerCount()!=1 || bridge.IsPaused().value_or(true) ||
+            sectionForFlight()!=flightSection || !flightInbox.Push(f,flightSection)) return;
+        wchar_t hud[240]{};
+        swprintf(hud,sizeof(hud)/sizeof(*hud),
+            L"Lanzamiento remoto #%u | muestra %u (%u ms)\nXYZ: %.2f  %.2f  %.2f | impacto no verificado",
+            f.launch,unsigned(f.sample),unsigned(f.age),f.p.x,f.p.y,f.p.z);
+        OverlaySetFlight(hud);
+        if (flightShown!=f.launch) {
+            flightShown=f.launch;
+            Log("flightsync: rx launch=%u first_sample=%u start=%.3f,%.3f,%.3f impact=unverified",
+                f.launch,unsigned(f.sample),f.start.x,f.start.y,f.start.z);
+        }
+        if (partnerImpact.Launch()!=f.launch) { partnerImpact.Start(f.launch); if (f.sample) partnerImpact.Add(0,f.start); }
+        if (auto hit=partnerImpact.Add(f.age,f.p)) impactGap("partner",*hit,impactPair.Partner(GetTickCount64(),*hit));
+        Log("flightsync: rx sample launch=%u seq=%u age_ms=%u xyz=%.3f,%.3f,%.3f",
+            f.launch,unsigned(f.sample),unsigned(f.age),f.p.x,f.p.y,f.p.z);
     };
     cb.onObjective = [&](const Objective& o) { objective = o; };
     cb.onTeleportRequest = [&](uint8_t slot) {
@@ -418,7 +824,11 @@ void CoopMain() {
     };
     CharacterId partnerChar = CharacterId::None;
     cb.onCharacterSelect = [&](uint8_t slot, CharacterId c) { Log("player %u is %s", slot, CharacterName(c)); partnerChar = c; };
-    cb.onEnemyStates = [&](const std::vector<EnemyState>& v) { if (syncEnemies) bridge.ApplyEnemyStates(v); };
+    cb.onEnemyStates = [&](const std::vector<EnemyState>& v, uint32_t epoch) {
+        if (!syncEnemies) return;
+        if (isHost) bridge.ApplyPartnerPlaces(v, epoch);
+        else bridge.ApplyEnemyStates(v, epoch, session.CaptureDamageOrigin());
+    };
     cb.onEnemyDamage = [&](uint8_t, const EnemyDamage& d) { if (syncEnemies) bridge.ApplyEnemyDamage(d); };
     PickupPolicy pickupPolicy;   // [sync] Pickups = log (default) | shared | perplayer | mixed
     pickupPolicy.rule = PickupPolicy::Parse(Lower(cfg.get("sync", "Pickups", "log")));
@@ -483,6 +893,13 @@ void CoopMain() {
     };
     session.setCallbacks(cb);
 
+    // The address that answered is the one to remember; found by itself when the remembered one does not (below).
+    uint16_t joinPort = port;
+    const std::string sessionName = cfg.get("session", "SessionName", "TLOU2 Co-op");
+    auto findHost = [&](uint32_t ms) -> std::optional<FoundHost> {   // one PC may answer from two cards: any of them will do
+        for (auto& h : Session::Discover(ms)) if (h.info.sessionName == sessionName) return h;
+        return std::nullopt;
+    };
     std::string updateHost;   // partner: the host's address, for the coop.dll auto-update
     // M8 relay (off unless RelayAddress / RelaySecret are set): play across networks through coop_relay.exe.
     std::string relayAddr = cfg.get("session", "RelayAddress", ""), relaySecret = cfg.get("session", "RelaySecret", "");
@@ -514,18 +931,29 @@ void CoopMain() {
         }
         while (addr.empty() && g_run) {
             OverlaySetStatus(L"Searching LAN for a host...");
-            auto hosts = Session::Discover(1500);
-            if (!hosts.empty()) { addr = hosts[0].address; hostPort = hosts[0].info.gamePort; Log("found host %s (%s)", addr.c_str(), hosts[0].info.sessionName.c_str()); }
+            if (auto h = findHost(1500)) { addr = h->address; hostPort = h->info.gamePort; Log("found host %s (%s)", addr.c_str(), h->info.sessionName.c_str()); }
         }
         Hello hello; hello.playerName = cfg.get("session", "PlayerName", "Player"); hello.wanted = wanted;
-        updateHost = addr;
+        updateHost = addr; joinPort = hostPort;
         if (!session.StartClient(addr, hostPort, hello)) Log("could not start client to %s", addr.c_str());
         else Log("joining host %s:%u", addr.c_str(), hostPort);
     }
     ULONGLONG lastJoinWait = GetTickCount64();
     bool selfMovingLogged = false;
-    std::string cloneLook; int cloneStage = 0; ULONGLONG cloneAt = 0, cloneWaitStart = 0, cloneLookCheckAt = 0; bool cloneLookPending = false;
+    CloneContext context;
+    bool localPresent = false;
+    SlotRecovery recovery;
+    CloneSlot slotSnapshot;
+    ClonePresence clonePresence;
+    unsigned long long spawnAskedAt = 0, spawnDoneAt = 0;   // clone stage 2
+    bool slotAvailable = false;
+    bool lastPresent = false, lastReady = false, lastLoaded = false;
+    ULONGLONG observedSince = 0, nextPackageCheck = 0;
+    std::string cloneLook; int cloneStage = 0; ULONGLONG cloneAt = 0, cloneWaitStart = 0;
     const bool cloneEnabled = cfg.getBool("clone", "Enabled", true);   // on unless a coop.ini says otherwise (user, 2026-10-18)
+    // Clone start (core/clonestart.h).
+    CloneStart cloneStart; cloneStart.fast = cfg.getBool("clone", "FastStart", true);
+    ULONGLONG stageAt = 0, localSince = 0, preloadAt = 0, peerInAt = 0; int stageSeen = 0;
     ULONGLONG lastCloneCheck = 0, player0Since = 0; uint64_t lastApLogged = 0; bool lastScriptedLogged = false;
     // Action-pack types that should not take the companion's place from the clone (cover-like).
     std::set<uint64_t> ignoredAps;
@@ -542,7 +970,7 @@ void CoopMain() {
     ULONGLONG last = GetTickCount64(), lastSend = 0, lastStatus = 0, lastDiscover = 0;
     uintptr_t lastPlayerObj = 1;
     ULONGLONG lastPosLog = 0, lastCmdPoll = 0, lastLevelPoll = 0, lastHide = 0, lastStance = 0, lastFiring = 0, lastPackCheck = 0, lastLogSend = 0, lastUpdateCheck = 0;
-    const bool autoUpdate = cfg.getBool("session", "AutoUpdateFromHost", true);
+    const bool autoUpdate = cfg.getBool("session", "AutoUpdateFromHost", false);   // off by default: it needs tools/share.py running on the host
     bool mainHooked = false, testWasDown = false;
     std::string keepLoad;   // package re-requested every 200 ms (want-loads look rebuilt each frame)
     unsigned long long keepLoadLog = 0;
@@ -556,6 +984,7 @@ void CoopMain() {
     unsigned long long faceWatchUntil = 0;   // facewatch report time
     unsigned long long lastGesturePoll = 0, lastClockLog = 0;
 
+    std::string enemyWorld;
     while (g_run) {
         ULONGLONG now = GetTickCount64();
         float dt = static_cast<float>(now - last) / 1000.f;
@@ -565,21 +994,41 @@ void CoopMain() {
         if (!isHost && rejoinAt && now >= rejoinAt) {
             rejoinAt = 0;
             Hello again; again.playerName = cfg.get("session", "PlayerName", "Player"); again.wanted = wanted;
-            if (session.StartClient(relaySecret.empty() ? updateHost : (relayAddr.empty() ? updateHost : relayAddr), relaySecret.empty() ? port : relayPort, again)) Log("joining host %s:%u again", updateHost.c_str(), port);
+            if (session.StartClient(relaySecret.empty() ? updateHost : (relayAddr.empty() ? updateHost : relayAddr), relaySecret.empty() ? joinPort : relayPort, again)) Log("joining host %s:%u again", updateHost.c_str(), joinPort);
         }
         // No answer from the host: say so, so a blocked network shows up in the log (a VPN
         // blocking the LAN looked like nothing at all, 2026-10-17).
         if (!isHost && !session.connected() && now - lastJoinWait > 10000) {
             lastJoinWait = now;
-            Log("still no answer from the host at %s (same network? VPN or firewall on the host?)", cfg.get("session", "HostAddress").c_str());
+            Log("still no answer from the host at %s (same network? VPN or firewall on the host?)", updateHost.c_str());
             OverlaySetStatus(L"Co-op: no answer from the host yet");
+            if (relaySecret.empty()) if (auto h = findHost(400); h && (h->address != updateHost || h->info.gamePort != joinPort)) {
+                Log("the host answers from another address, %s: joining there", h->address.c_str());
+                updateHost = h->address; joinPort = h->info.gamePort;
+                Hello again; again.playerName = cfg.get("session", "PlayerName", "Player"); again.wanted = wanted;
+                session.StartClient(updateHost, joinPort, again);
+            }
         }
+        if (!isHost && relaySecret.empty() && session.connected() && updateHost != mine.host && updateHost != "127.0.0.1") { mine.host = updateHost; SavePlayerData(dir, mine); }
         if (syncEnemies) {
+            // The world of the current task: another one has other enemies. Streaming inside a world keeps them.
+            if (auto w = bridge.CurrentWorldPack(); !w.empty() && w != enemyWorld) {
+                if (!enemyWorld.empty()) bridge.NewEnemyScene("another world", true);
+                enemyWorld = w;
+            }
             ULONGLONG nowE = GetTickCount64();
             if (isHost && session.peerCount() > 0 && nowE - enemySnapAt > 200) { enemySnapAt = nowE; bridge.QueueEnemySnapshot(); }
-            if (!isHost && session.connected() && nowE - enemySnapAt > 2000) { enemySnapAt = nowE; bridge.QueueEnemySnapshot(true); }
-            if (auto v = bridge.TakeEnemyOut(); !v.empty()) session.SendEnemyStates(v);
-            for (const auto& d : bridge.TakeDamageOut()) session.SendEnemyDamage(d);
+            if (!isHost && session.connected() && nowE - enemySnapAt > 2000) {
+                enemySnapAt = nowE;
+                bridge.QueueEnemySnapshot(true, session.CaptureDamageOrigin());
+            }
+            uint32_t enemyEpoch = 0;
+            if (auto v = bridge.TakeEnemyOut(enemyEpoch); !v.empty()) session.SendEnemyStates(v, enemyEpoch);
+            if (!isHost) {
+                uint32_t placesEpoch = 0;
+                if (auto p = bridge.TakePlacesOut(placesEpoch); !p.empty()) session.SendEnemyStates(p, placesEpoch);
+                bridge.FlushEnemyReports(session);
+            }
         }
         if (auto picked = TakePickedUp(); !picked.empty()) bridge.QueueNamePickups(std::move(picked));
         {   // attack hook records (friendly fire): logged twice a second
@@ -610,6 +1059,7 @@ void CoopMain() {
         }
         if (uint32_t r = CheckpointRestarts(); r != cpRestartsSeen) {
             cpRestartsSeen = r;
+            bridge.NewEnemyScene("restart", true);
             Log("checkpoint: restart (#%u)", r);
             if (!isHost) ownRestartAt = GetTickCount64();
             if (restartsToIgnore) { --restartsToIgnore; Log("m7: restart #%u was asked for by the host, not reported back", r); }
@@ -631,10 +1081,52 @@ void CoopMain() {
             std::string w = Lower(bridge.CurrentChapterWorld());
             OverlaySetInGame(self.has_value() && !w.empty() && w != "world-game-start");
         }
+        // `prueba`: both throws measured here, ours and hers, and how far apart they land.
+        if (bridge.HasPlayer(0) && bridge.HasPlayer(1)) probeSeen=now;
+        if (probeActive && (flightActive || throwIdActive || now-probeSeen>2000)) {
+            ThrowIdDrain(true); probeActive=false; Log("throwprobe: off, a player is gone");
+        }
+        if (ThrowProbing() && !probeActive && !flightActive && !throwIdActive && now>=probeRetry && bridge.HasPlayer(0) && bridge.HasPlayer(1) && !bridge.IsPaused().value_or(true)) {
+            probeRetry=now+5000; impactPair.Reset();
+            probeActive=ThrowIdBegin(true); Log("throwprobe: %s",probeActive?"on":"NOT available");
+        }
+        if (probeActive) {
+            ThrowIdDrain(false);
+            while (auto hit=TakeOwnImpact()) impactGap("own",*hit,impactPair.Partner(GetTickCount64(),*hit));
+            while (auto hit=TakeCloneImpact()) impactGap("clone",*hit,impactPair.Clone(GetTickCount64(),*hit));
+        }
+        if (flightActive) {
+            if (!session.connected() || session.peerCount()!=1 || mirror.enabled || sectionForFlight()!=flightSection)
+                stopFlight("session or story section changed");
+            else if (self && !(self->flags&8) && !bridge.IsPaused().value_or(true)) {
+                ThrowIdDrain(false);
+                while (auto hit=TakeCloneImpact()) impactGap("clone",*hit,impactPair.Clone(GetTickCount64(),*hit));
+                if (now>=nextFlightSend) {
+                    nextFlightSend=now+50;
+                    // Use a fresh clock after sampling. Limit attribution to a nearby local release.
+                    const auto sample=ThrowFlightSample(flightSection,GetTickCount64());
+                    if (sample && Distance(self->pos,{sample->start.x,sample->start.y,sample->start.z})<=5.f) {
+                        session.SendFlightSample(*sample);
+                        if (flightSent!=sample->launch) {
+                            flightSent=sample->launch;
+                            Log("flightsync: tx launch=%u start=%.3f,%.3f,%.3f impact=unverified",
+                                sample->launch,sample->start.x,sample->start.y,sample->start.z);
+                        }
+                    }
+                }
+            } else {
+                // Do not leave queued throws across pause/loading or a respawn.
+                stopFlight("player paused, dead or unavailable");
+            }
+        }
         if (self) {
             self->character = myCharacter;
             if (bool mv = (self->flags & kMoving) != 0; mv != selfMovingLogged) { selfMovingLogged = mv; Log("self: %s (stick world %.2f %.2f)", mv ? "moving" : "stopped", self->moveX, self->moveZ); }
-            if (now - lastSend >= 50) { session.SendPlayerState(*self); lastSend = now; }
+            if (now - lastSend >= sendEveryMs) {
+                if (isHost && bridge.storyActive_ && !(self->flags & 12)) self->storyDina = bridge.TakeStoryDina();
+                session.SendPlayerState(*self);
+                lastSend = now;
+            }
             if (isHost) gate.ReportPosition(0, self->pos);
         }
 
@@ -706,7 +1198,7 @@ void CoopMain() {
                 if (explored.Visit(cur)) explored.Save(Narrow(dir + L"tlou2-coop\\explored.txt"));
                 bridge.QueueReadSectionIds();
                 lastSectionSend = 0;
-                if (sectionJumped) { sectionJumped = false; selfRedressAt = now + 3000; }
+                if (sectionJumped) { sectionJumped = false; selfRedressAt = now + 3000; if (now - enemyJumpAt < 60000) bridge.NewEnemyScene("section jump", true); }
                 // A new task can respawn the story companion with her AI on; the passive set-up ran only once
                 // (QueueCompanionHidden), so the 2 s re-hide now redoes it.
                 bridge.companionLogged_ = false;
@@ -729,7 +1221,14 @@ void CoopMain() {
             bool press = (keyDown && !sectionKeyPrev) || sectionCmdPress;
             sectionKeyPrev = keyDown; sectionCmdPress = false;
             SectionWhere where = explored.Classify(mySection, partnerSection);
-            bool apart = (partnerSection.valid() && mySection.valid() && !partnerSection.sameAs(mySection)) || bridge.PartnerFar();
+            bool apart = !mirror.enabled && ((partnerSection.valid() && mySection.valid() && !partnerSection.sameAs(mySection)) || bridge.PartnerFar());
+            bridge.storyActive_ = (storyMode == "log" || storyMode == "correct") && rcIdentity &&
+                !dinaIsolation && linked && !apart && bridge.cloneDrive_ && mySection.sameAs(partnerSection) &&
+                mySection.world == "world-watchtower" && mySection.task == "wat-explore-capitol-hill";
+            if (isHost && bridge.storyActive_ && now >= nextStory) {
+                nextStory = now + 500;
+                bridge.QueueStoryDina(std::nullopt, false);
+            }
             if (apart != bridge.cloneApart_.load()) {
                 bridge.cloneApart_ = apart;
                 Log("section: %s", apart ? "partner in another section: their clone hidden and not driven here" : "same section again: clone back");
@@ -743,7 +1242,7 @@ void CoopMain() {
                     Log("section: going to the partner's section '%s' / '%s' (%s)", t.world.c_str(), t.task.c_str(), where == SectionWhere::Explored ? "explored before" : "unexplored, confirmed");
                     OverlayNotify(L"Going to your partner's section");
                     bridge.QueueJumpToSection(t.findA, t.findB);
-                    sectionJumped = true;
+                    sectionJumped = true; enemyJumpAt = GetTickCount64(); bridge.NewEnemyScene("section jump asked", true);
                 } else {
                     Log("section: can't go to '%s' / '%s': its task ids did not come with it", t.world.c_str(), t.task.c_str());
                     OverlayNotify(L"Can't go to your partner's section yet (its task is unknown)");
@@ -766,22 +1265,79 @@ void CoopMain() {
 
         // Command file: lets a developer drive tests without touching the game window.
         bool cmdTeleport = false;
-        if (now - lastCmdPoll >= 500) {
+        for (auto a:OverlayTakeThrowActions()) {
+            if (a==ThrowAction::FlightOn && throwMode()==ThrowMode::Off)
+                pendingPanelFlightUntil=now+2200; // wait for focus/game to resume after closing the panel
+            else {
+                if (a==ThrowAction::Start || a==ThrowAction::FlightOff) pendingPanelFlightUntil=0;
+                handleThrowAction(a,now);
+            }
+        }
+        if (pendingPanelFlightUntil) {
+            if (throwMode()!=ThrowMode::Off) pendingPanelFlightUntil=0;
+            else if (now>=pendingPanelFlightUntil ||
+                     (bridge.GameWindowFocused() && !bridge.IsPaused().value_or(true))) {
+                pendingPanelFlightUntil=0;
+                handleThrowAction(ThrowAction::FlightOn,now);
+            }
+        }
+        const bool f7 = bridge.GameWindowFocused() && (GetAsyncKeyState(VK_F7) & 0x8000);
+        const bool toggleMirror = f7 && !mirrorKey;
+        mirrorKey = f7;
+        if (toggleMirror || now - lastCmdPoll >= 500) {
             lastCmdPoll = now;
             std::wstring cmdPath = dir + L"tlou2-coop\\cmd.txt";
-            Ini cmd;
+            std::string text;
+            if (toggleMirror) text = mirror.enabled || mirror.deadline ? "espejo off\n" : "espejo on\n";
+            for (const auto& command : OverlayTakeCommands()) { text += command; text += "\n"; }
             if (GetFileAttributesW(cmdPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                std::string text;
                 if (FILE* f = _wfopen(cmdPath.c_str(), L"rb")) {
-                    static char b[16384]; size_t n = fread(b, 1, sizeof(b) - 1, f); fclose(f); text.assign(b, n);
+                    static char b[16384]; size_t n = fread(b, 1, sizeof(b) - 1, f); fclose(f); text.append(b, n);
+                    DeleteFileW(cmdPath.c_str());
                 }
-                DeleteFileW(cmdPath.c_str());
+            }
+            if (!text.empty()) {
                 // One command per line (or ';'). Input lines queue up and play in order.
                 for (char& c : text) if (c == ';' || c == '\r') c = '\n';
                 for (auto& raw : SplitList(text, '\n')) {
                     std::string line = Lower(Trim(raw));
+                    if (line.empty()) continue;
                     Log("command: %s", line.c_str());
-                    if (HandleToggle(line, bridge) || HandleCombatCommand(line)) {}   // "<switch> on|off" for the simple clone switches
+                    try {
+                    if (line == "mirror off" || line == "espejo off") {
+                        stopMirror("command");
+                        continue;
+                    }
+                    if (line == "mirror" || line == "mirror on" || line == "espejo" || line == "espejo on") {
+                        if (!mirror.enabled) {
+                            mirror.Request(now);
+                            reportMirror("Orden recibida");
+                        }
+                        continue;
+                    }
+                    // Independent dispatch avoids adding depth to the MSVC-limited chains.
+                    if (line == "dinamove on" || line == "dinamove off") {
+                        if (line == "dinamove off") { bridge.dinaMotion_ = false; SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0); Log("P2.11: motion off"); }
+                        else if (dinaIsolation && dinaBaseline && dinaStarted && bridge.HasPlayer(1) && bridge.clonePackages_.Ready() && !bridge.cloneApart_.load()) {
+                            bridge.dinaMotion_ = true; Log("P2.11: world-stick + raw left stick motion on (no combat)");
+                        } else Log("P2.11: motion refused; wait for baseline and live Dina packages");
+                        continue;
+                    }
+                    if (const auto action=ParseThrowAction(line)) {
+                        handleThrowAction(*action,now);
+                        continue;
+                    }
+                    if (line == "quickthrow on" || line == "quickthrow off") {
+                        bridge.quickThrowEnabled_ = line == "quickthrow on";
+                        Log("quickthrow: %s (experimental solo mirror only)", bridge.quickThrowEnabled_.load() ? "on" : "off");
+                        continue;
+                    }
+                    if (line == "spawninfo") { bridge.QueueSpawnInfoReport(); continue; }
+                    if (line == "characterinfo 0" || line == "characterinfo 1") {
+                        bridge.QueueCharacterInfo(line.back() == '1' ? 1u : 0u); continue;
+                    }
+                    const bool handled = [&]() -> bool {
+                    if (HandleToggle(line, bridge) || HandleCombatCommand(line) || HandleFindHash(line)) {}   // "<switch> on|off" for the simple clone switches
                     else if (line == "teleport") cmdTeleport = true;
                     else if (line == "modules") LogInputModules();
                     else if (line == "inputstats") InputLogStats();
@@ -960,7 +1516,11 @@ void CoopMain() {
                         for (auto& [o, n] : rows) { char b[64]; snprintf(b, sizeof(b), " obj+%llx:%u", static_cast<unsigned long long>(o - reinterpret_cast<uintptr_t>(exe)), n); outs += b; }
                         Log("tracedump: %zu natives%s", rows.size(), outs.c_str());
                     }
-                    else if (line == "padmirror on" || line == "padmirror off") {
+                    else return false;
+                    return true;
+                    }();
+                    if (!handled) {
+                    if (line == "padmirror on" || line == "padmirror off") {
                         bridge.padMirror_ = line == "padmirror on";
                         uintptr_t s2 = bridge.JoypadSlot(2), s3 = bridge.JoypadSlot(3);
                         Log("padmirror: %s (slot 2 %p, slot 3 %p)", bridge.padMirror_ ? "on" : "off", reinterpret_cast<void*>(s2), reinterpret_cast<void*>(s3));
@@ -1101,7 +1661,7 @@ void CoopMain() {
                     else if (line.rfind("gotosection ", 0) == 0) {   // gotosection <chapter without world-> <task>: test jump
                         std::istringstream gs(line.substr(12)); std::string ch, tk; gs >> ch >> tk;
                         auto fnv = [](const std::string& t) { uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : t) { h ^= c; h *= 0x100000001b3ull; } return h; };
-                        if (!ch.empty() && !tk.empty()) { Log("section: gotosection '%s' / '%s'", ch.c_str(), tk.c_str()); bridge.QueueJumpToSection(fnv(ch), fnv(tk)); sectionJumped = true; }
+                        if (!ch.empty() && !tk.empty()) { Log("section: gotosection '%s' / '%s'", ch.c_str(), tk.c_str()); bridge.QueueJumpToSection(fnv(ch), fnv(tk)); sectionJumped = true; enemyJumpAt = GetTickCount64(); bridge.NewEnemyScene("section jump asked", true); }
                     }
                     else if (line.rfind("facelead ", 0) == 0) { bridge.cloneFaceLead_ = static_cast<float>(atof(line.c_str() + 9)); Log("facelead: %.2f s", bridge.cloneFaceLead_); }
                     else if (line.rfind("gesturedirect ", 0) == 0) bridge.QueueGestureDirect(1, std::stoull(line.substr(14), nullptr, 16));   // gesturedirect <0xid>: on player 1
@@ -1172,6 +1732,8 @@ void CoopMain() {
                         bridge.QueueBuddyTeleport(p, self->yaw);
                     }
                     else if (!InputScriptAdd(line)) Log("command not understood: %s", line.c_str());
+                    }
+                    } catch (const std::exception& e) { Log("command failed: %s", e.what()); }
                 }
             }
         }
@@ -1187,16 +1749,150 @@ void CoopMain() {
         }
         testWasDown = testDown;
 
-        if (now - lastFiring >= 33) { lastFiring = now; bridge.PollFiring(); bridge.TickCombat(); }   // also samples the camera yaw sent for her facing (was 100 ms)
-        bridge.TickPadMirror();
-        bridge.TickCloneDrive();
+        const bool deferSetup = rcIdentity && !dinaIsolation &&
+            DeferWatchtowerSetup(bridge.CurrentWorldPack(), bridge.CurrentTask());
+        if (bridge.deferSetup_.exchange(deferSetup) != deferSetup) {
+            Log("watchtower: automatic look and spawn %s (task '%s')",
+                deferSetup ? "deferred" : "resumed", bridge.CurrentTask().c_str());
+            if (deferSetup && (cloneStage == 1 || cloneStage == 7)) cloneStage = 0;
+            if (!deferSetup) dinaAttempted = false;
+            player0Since = 0;
+        }
+        if (mirror.deadline) {
+            const auto pack = bridge.CurrentWorldPack();
+            if (!mirror.Waiting(now)) stopMirror("tiempo agotado, pulsa F7 en partida");
+            else if (!HostMirror::Allowed(isHost, session.peerCount(), rcIdentity, dinaIsolation, cloneEnabled))
+                stopMirror(!isHost ? "requiere host" : session.peerCount() ? "hay otro jugador" :
+                    !rcIdentity ? "activa StrictIdentity" : dinaIsolation ? "usa DinaIsolation = false" : "activa Enabled en clone");
+            else if (bridge.padMirror_) stopMirror("desactiva padmirror");
+            else if (deferSetup) reportMirror("Esperando una tarea jugable en Watchtower");
+            else if (!self || !bridge.HasPlayer(0) || !HostMirror::Valid(*self) || pack.empty() || pack == "world-game-start")
+                reportMirror("Esperando al jugador local");
+            else if (bridge.InCinematic()) reportMirror("Esperando fin de cinematica");
+            else if (chapterPartner(pack) != CharacterId::Dina) reportMirror("Carga un capitulo con Dina");
+            else if (bridge.HasPlayer(1) && !bridge.CloneIsDina()) reportMirror("Ranura ocupada por otro personaje");
+            else if (mirror.Start(*self)) {
+                bridge.ResetCloneSource();
+                bridge.mirrorActive_ = true;
+                reportMirror("Esperando nivel estable");
+            }
+        }
+        if (mirror.enabled) {
+            if (session.peerCount() || !self || !bridge.HasPlayer(0) || deferSetup ||
+                bridge.InCinematic() || bridge.padMirror_ || !HostMirror::Valid(*self) ||
+                chapterPartner(bridge.CurrentWorldPack()) != CharacterId::Dina) {
+                stopMirror("session or gameplay changed");
+            } else {
+                auto frame = mirror.Frame(*self);
+                if (!WorldSpotUsable(frame.pos, &self->pos)) stopMirror("invalid target");
+                else {
+                    bridge.peerPositionAt_ = GetTickCount64();
+                    feedClone(frame, true);
+                }
+            }
+        }
+        bridge.TickHeldPackages(now);
+        const bool peerFresh = FreshPeerPosition(GetTickCount64(), bridge.peerPositionAt_.load());
+        if (rcIdentity && !dinaIsolation) {
+            if (!peerFresh && (cloneStage == 1 || cloneStage == 7)) {
+                Log("clone: stale peer position, cancelling spawn stage %d", cloneStage);
+                cloneStage = 0;
+                player0Since = 0;
+            }
+            const bool linked = isHost ? (mirror.enabled || session.peerCount() > 0) : session.connected();
+            const auto pack = bridge.CurrentWorldPack();
+            if (cloneStage != stageSeen) { stageSeen = cloneStage; stageAt = now; }
+            if (!peerFresh) peerInAt = 0; else if (!peerInAt) peerInAt = now;
+            // Her outfit files while the partner is still loading: 20 files that used to be asked for only once they
+            // were in, with 20 s of waiting after them.
+            if (!bridge.HasPlayer(0) || deferSetup) localSince = 0; else if (!localSince) localSince = now;
+            if (cloneStart.fast && linked && cloneEnabled && cloneStage == 0 && localSince && now - localSince >= 5000 && !bridge.HasPlayer(1) &&
+                !bridge.ClonePackagesHeld() && now - preloadAt >= 15000 && !pack.empty() && pack != "world-game-start" && now - bridge.levelChangeAt_.load() >= 5000 &&
+                (!isHost || chapterPartner(pack) == CharacterId::Dina)) {
+                preloadAt = now;
+                Log("clone: outfit files asked for ahead of time");
+                bridge.WantCloneLook(lookPackages(isHost ? "dina-player" : "ellie-seattle"));
+                bridge.HoldClonePackages();
+            }
+            const bool hasLocal = bridge.HasPlayer(0);
+            if (hasLocal != localPresent) {
+                localPresent = hasLocal;
+                Log("local lifecycle: present=%d stage=%d task='%s'", hasLocal, cloneStage, bridge.CurrentTask().c_str());
+                if (!hasLocal) { player0Since = 0; bridge.CancelLookSwap(); }
+            }
+            slotSnapshot = bridge.ReadCloneSlot();
+            const bool present = clonePresence.Update(slotSnapshot, now);
+            bridge.SampleClone(now, slotSnapshot, present);
+            const bool available = recovery.Available(slotSnapshot, now);
+            if (available && !slotAvailable && !slotSnapshot.Empty())
+                Log("clone: retired slot stable for 5 s, id %u process id %u", slotSnapshot.id, slotSnapshot.processId);
+            slotAvailable = available;
+            const bool sessionChanged = context.linked != (linked && cloneEnabled) || context.chapter != pack;
+            const bool changed = context.Update(linked && cloneEnabled, pack, bridge.levelChangeAt_.load());
+            if (changed) {
+                dinaAttempted = false;
+                player0Since = 0;
+                if (sessionChanged && (cloneStage == 1 || cloneStage == 7)) cloneStage = 0;
+            }
+            const bool ready = (!isHost || bridge.peerPositionAt_.load()) && context.Supports(isHost, chapterPartner(pack) == CharacterId::Dina,
+                isHost ? "dina-player" : "ellie-seattle") && cloneStart.MayMove(isHost, cloneStage, now - stageAt) && present && bridge.HasPlayer(0) &&
+                (isHost ? bridge.CloneIsDina() : bridge.CloneIsEllie());
+            if (present && !lastPresent) observedSince = now;
+            // Keep sampling through the 30 s body check and after a disappearance.
+            // Package loss is evidence only, never a reason to kill or replace a player.
+            if (linked && cloneEnabled && (isHost ? cloneLook == "dina-player" : cloneStage == 3) &&
+                !bridge.clonePkgs_.empty() && cloneStage != 7 && now >= nextPackageCheck) {
+                bridge.QueueCloneLookCheck();
+                nextPackageCheck = now + 1000;
+            }
+            const bool loaded = bridge.clonePackages_.Ready();
+            if (changed || present != lastPresent || ready != lastReady || loaded != lastLoaded) {
+                if (present != lastPresent) {
+                    if (!present) Log("clone: player 1 absent after %llu ms observed", now - observedSince);
+                    bridge.QueuePlayerTable();
+                }
+                lastLoaded = loaded;
+                Log("clone lifecycle: chapter=%s linked=%d stage=%d present=%d held=%d packages=%d drive=%d",
+                    pack.c_str(), linked, cloneStage, present, bridge.PlayerSlotHeld(1), int(loaded), ready);
+                if (present) bridge.QueueCharacterInfo(1);
+                if (ready && !lastReady && peerInAt) Log("clone: she follows %.1f s after the partner was in the game", (now - peerInAt) / 1000.f);
+                lastPresent = present;
+                lastReady = ready;
+            }
+            if (bridge.cloneDrive_ && !ready) { SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0); }
+            bridge.cloneDrive_ = ready;
+            if (mirror.enabled) {
+                if (ready) {
+                    if (mirrorStatus != "Control activo") bridge.QueuePlayerShow(1);
+                    reportMirror("Control activo");
+                } else if (cloneStage == 3) reportMirror("Verificando cuerpo de Dina");
+                else if (cloneStage == 2) reportMirror("Generando a Dina");
+                else if (cloneStage == 7) reportMirror("Cargando paquetes de Dina");
+                else if (dinaAttempted && !present) stopMirror("fallo de carga o generacion, revisa el log");
+                else if (present) reportMirror("Esperando identidad de Dina");
+                else if (!slotAvailable) reportMirror("Esperando ranura libre");
+                else reportMirror("Esperando nivel estable");
+            }
+        }
+        if (throwIdActive) {
+            if (!isHost || session.peerCount() || mirror.enabled || bridge.CurrentTask() != throwIdTask)
+                stopThrowId("context changed");
+            else if (now - throwIdStarted >= 300000) stopThrowId("timeout");
+            else ThrowIdDrain(false);
+        }
+        bridge.quickThrowSolo_ = isHost && mirror.enabled && !session.peerCount() && !dinaIsolation;
+        if (now - lastFiring >= 33) { lastFiring = now; bridge.PollFiring(); if (!dinaIsolation) bridge.TickCombat(); }   // also samples the camera yaw sent for her facing (was 100 ms)
+        if (now - lastBag >= 33) { lastBag = now; bridge.TickBag(); }
+        FaultWatchLog();
+        if (!dinaIsolation) { bridge.TickPadMirror(); bridge.TickCloneDrive(); }
+        else { bridge.cloneDrive_ = false; if (bridge.dinaMotion_.load()) bridge.TickDinaMotion(); }
         // Clone mode ([clone] Enabled): the other player is a real second player (player 1) on
         // this PC, wearing their look and driven by their stick and allowlisted buttons. The
         // story companion is hidden on the host except in cinematics (where the plot shows her);
         // the clone is hidden in cinematics instead. Respawned after a level load removes her.
-        if (cloneEnabled && now - lastCloneCheck >= 2000) {
+        if (cloneEnabled && now - lastCloneCheck >= (rcIdentity ? 500u : 2000u)) {
             lastCloneCheck = now;
-            bool linked = isHost ? session.peerCount() > 0 : session.connected();
+            bool linked = isHost ? (mirror.enabled || session.peerCount() > 0) : session.connected();
             auto pack = bridge.CurrentWorldPack();
             bool chapter = !pack.empty() && pack != "world-game-start";
             // Wait for our own player: spawning player 1 during a level load (player 0 not there
@@ -1204,10 +1900,12 @@ void CoopMain() {
             // (crash 11:17). Our player must have existed for 5 s.
             if (bridge.HasPlayer(0)) { if (!player0Since) player0Since = now; } else player0Since = 0;
             bool settled = player0Since && now - player0Since > 5000;
-            if (linked && chapter && settled && cloneStage == 0) {
+            // A welcome at the title screen is not a loaded remote player.
+            const bool peerLoaded = !rcIdentity || dinaIsolation || peerFresh;
+            if (!deferSetup && linked && peerLoaded && chapter && settled && cloneStage == 0 && ((!dinaIsolation && !rcIdentity) || !dinaAttempted)) {
                 // A partner that rejoins finds the clone still there (no respawn), so turn the
                 // drive back on here too: without it the old NPC puppet took over story Dina (07:02).
-                if (!bridge.cloneDrive_) { bridge.cloneDrive_ = true; bridge.ReleasePuppet(); Log("clone mode: partner back, clone drive on"); }
+                if (!rcIdentity && !dinaIsolation && !bridge.cloneDrive_) { bridge.cloneDrive_ = true; bridge.ReleasePuppet(); Log("clone mode: partner back, clone drive on"); }
                 // Once per mod start (an older clone may wear the wrong look), and again whenever a
                 // level load has removed her.
                 if (!cloneSetUp || !bridge.HasPlayer(1)) {
@@ -1217,22 +1915,34 @@ void CoopMain() {
                         const CharacterInfo* info = roster.character(partnerChar);
                         look = info ? info->LookFor(Lower(pack)) : std::string();
                     }
-                    if (look.empty()) look = "ellie-seattle";
+                    if (rcIdentity) {
+                        const auto* info = roster.character(chapterPartner(pack));
+                        look = isHost ? (info ? info->LookFor(Lower(pack)) : std::string()) : "ellie-seattle";
+                        if (isHost && look != "dina-player") { Log("RC1: chapter companion '%s' has no validated native spawn; blocked", look.c_str()); }
+                    } else look = directDina ? "dina-player" : "ellie-seattle";
                     cloneLook = look; cloneStage = 1; cloneAt = now;
                     // A mod reload finds the clone from the last instance still there: dress that one
                     // instead of spawning another. Every reload spawned a new player 1 and orphaned the
                     // old one, until a state-script pool ran out and the game crashed (08:37, null+0x10
                     // in SsManager::OnSpawnStateScript after a day of reloads).
-                    if (bridge.HasPlayer(1)) { cloneStage = 0; bridge.QueuePlayerShow(1); Log("clone mode: player 1 is still there from before the reload; keeping her as she is"); }   // re-dressing her on every reload lost her torso mesh (user 09:18)
-                    bridge.cloneDrive_ = true;
+                    if (bridge.HasPlayer(1)) {
+                        cloneStage = 0;
+                        const bool compatible = !rcIdentity || (isHost
+                            ? chapterPartner(pack) == CharacterId::Dina && bridge.CloneIsDina()
+                            : bridge.CloneIsEllie());
+                        if (compatible) bridge.QueuePlayerShow(1);
+                        Log("clone: occupied slot on reload, compatible=%d, preserving existing body", compatible);
+                    }
+                    bridge.cloneDrive_ = !rcIdentity && !dinaIsolation;
                     bridge.DropRemoteBody();
-                    Log("clone mode: spawning the other player as '%s'", look.c_str());
+                    if (cloneStage == 1) Log("clone mode: requesting the other player as '%s'", look.c_str());
                 }
                 // Plot moments: a cinematic, or the story companion in a scripted anim or inside an
                 // action pack (boost, door, squeeze; "trace dina" showed the level scripts polling
                 // npc-is-in-scripted-anim? and npc-get-entered-ap-type on her). Then the story
                 // companion does it herself and the clone steps aside; afterwards the clone takes
                 // over from where she ended up.
+                if (!dinaIsolation && !rcIdentity) {
                 if (isHost && partnerChar != CharacterId::None) bridge.QueuePlotState(CharacterName(partnerChar));
                 // npc-get-entered-ap-type gives 0 outside an action pack (sub_140636280), else the
                 // type's name id. Cover is an action pack too; log every type seen so cover-like ones
@@ -1271,9 +1981,10 @@ void CoopMain() {
                 if (cine != cloneCineShown) {
                     cloneCineShown = cine;
                     bridge.QueuePlayerShow(1, !cine);
-                    if (isHost) bridge.QueueCompanionHidden(!cine, true);
+                    if (isHost) bridge.QueueCompanionHidden(!cine && bridge.HasPlayer(1), true);
                     Log("clone mode: %s", cine ? (plotMove ? "companion plot move (scripted anim or action pack), story companion shown, clone hidden" : "cinematic, story companion shown, clone hidden") : "gameplay, clone shown, story companion hidden");
-                } else if (isHost && !cine) bridge.QueueCompanionHidden(true, true);
+                } else if (isHost && !cine && bridge.HasPlayer(1)) bridge.QueueCompanionHidden(true, true);
+                }
             }
             if (!linked && bridge.cloneDrive_) { bridge.cloneDrive_ = false; SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0); }
         }
@@ -1282,12 +1993,8 @@ void CoopMain() {
         // packages are in (the request waits on them by itself), then show her meshes.
         // The look's packages load slowly or not at all while the game is in the background:
         // keep checking and dress her once they are in.
-        if (cloneLookPending && cloneStage == 0 && now - cloneLookCheckAt > 10000) {
-            cloneLookCheckAt = now;
-            bridge.QueueCloneLookCheck();
-            if (bridge.clonePkgsLoaded_) { cloneLookPending = false; bridge.QueuePlayerLook(1, cloneLook); cloneStage = 6; cloneAt = now + 2000; Log("clone: packages for '%s' are in now, dressing her", cloneLook.c_str()); }
-        }
-        if (redressAt && now >= redressAt) { redressAt = 0; bridge.QueuePlayerShow(1); if (!cloneLook.empty()) bridge.QueuePlayerLook(1, cloneLook); scheduleShows(now); }
+        // P2.3: never automatically request a cross-character redress.
+        if (redressAt && now >= redressAt) { redressAt = 0; bridge.QueuePlayerShow(1); scheduleShows(now); }
         if (bodyPollUntil && now >= bodyPollAt) {
             bodyPollAt = now + 500;
             int t = bridge.meshTotal_.load(), v = bridge.meshVisible_.load();
@@ -1298,7 +2005,24 @@ void CoopMain() {
                 bodyPollUntil = 0;
             } else bridge.QueueCloneMeshPoll();
         }
-        if (bridge.cloneRespawnReq_.exchange(false)) { cloneStage = 1; cloneAt = now + 1500; }
+        if (bridge.cloneRespawnReq_.exchange(false) && !dinaIsolation) {
+            if (rcIdentity) {
+                // Re-enter normal chapter selection after teardown, never reuse the old look.
+                cloneStage = 0;
+                dinaAttempted = false;
+                player0Since = 0;
+            } else { cloneStage = 1; cloneAt = now + 1500; }
+        }
+        if (rcIdentity && !dinaIsolation && (cloneStage == 1 || cloneStage == 7) &&
+            (!context.Supports(isHost, chapterPartner(context.chapter) == CharacterId::Dina, cloneLook) ||
+             !bridge.HasPlayer(0) || bridge.HasPlayer(1))) {
+            Log("clone: cancelled incompatible or unavailable spawn '%s'", cloneLook.c_str());
+            dinaAttempted = context.linked && bridge.HasPlayer(0) && !bridge.HasPlayer(1) &&
+                isHost && chapterPartner(context.chapter) != CharacterId::Dina;
+            cloneStage = 0;
+        }
+        // She vanished during the 30 s body check: start over now instead of after it.
+        if (cloneStage == 3 && rcIdentity && !dinaIsolation && !bridge.HasPlayer(1) && !clonePresence.live.Live()) cloneAt = now;
         if (cloneStage && now >= cloneAt) {
             // A removed clone's handle stays in player 1's table entry, also after a level load (PC B 10:11, the
             // spawn then works). Spawning 0.5 s after a kill, while she was still being torn down, faulted and
@@ -1307,40 +2031,140 @@ void CoopMain() {
             static bool spawnDeferred = false;
             ULONGLONG sinceLevel = bridge.levelChangeAt_ ? now - bridge.levelChangeAt_ : ~0ull;
             ULONGLONG sinceTask = bridge.taskChangeAt_ ? now - bridge.taskChangeAt_ : ~0ull;
-            const bool busy = cloneStage == 1 && (sinceLevel < cloneSpawnQuietMs || (cloneSpawnWaitTask && sinceTask < cloneSpawnQuietMs) || bridge.cloneApart_.load());
+            const ULONGLONG sinceOurs = bridge.ourLevelsAt_ ? now - bridge.ourLevelsAt_ : ~0ull;
+            const SpawnQuiet quiet{cloneStart.fast ? sinceLevel : std::min(sinceLevel, sinceOurs), sinceTask, sinceOurs};
+            // Our own change of clothes first (partner's PC): it used to be over long before the 20 s were.
+            const bool dressing = bridge.LookSwapActive() || (!pendingLook.empty() && localSince && now - localSince < 20000);
+            const bool busy = cloneStage == 1 && (!quiet.Ok(cloneSpawnQuietMs, cloneSpawnWaitTask) || dressing || bridge.cloneApart_.load());
             if (busy) {
-                if (!spawnDeferred) { spawnDeferred = true; Log("clone: spawn deferred (%s)", bridge.cloneApart_.load() ? "the partner is in another section" : "a level load or task change is less than the quiet time ago"); }
+                if (!spawnDeferred) { spawnDeferred = true; Log("clone: spawn deferred (%s)", bridge.cloneApart_.load() ? "the partner is in another section" : dressing ? "our own player is changing clothes" : "a level load or task change is less than the quiet time ago"); }
                 cloneAt = now + 500;
             } else if (cloneStage == 1 && spawnDeferred) { spawnDeferred = false; Log("clone: level quiet for %llu ms and same section, spawning", sinceLevel == ~0ull ? 0ull : static_cast<unsigned long long>(sinceLevel)); }
             bool held = !busy && cloneStage == 1 && bridge.PlayerSlotHeld(1);
             if (!held) heldSince = 0; else if (!heldSince) heldSince = now;
+            const bool strict = rcIdentity && !dinaIsolation;
+            const auto expected = strict ? std::optional<CloneSlot>(slotSnapshot) : std::nullopt;
             if (busy) {}
-            else if (held && now - heldSince < 5000) {
+            else if (held && dinaIsolation) { cloneStage = 0; dinaAttempted = true; Log("P2.9: occupied slot; isolation stopped"); }
+            else if (strict && cloneStage == 1 && !slotAvailable) { cloneAt = now + 1000; }
+            else if (held && !strict && now - heldSince < 5000) {
                 Log("clone: player 1's slot still holds a removed clone; spawning in %llu s", (5000 - (now - heldSince)) / 1000 + 1);
                 cloneAt = now + 1000;
             }
             else if (cloneStage == 1) {
+                if (rcIdentity && (cloneLook != "dina-player" && (isHost || cloneLook != "ellie-seattle"))) {
+                    cloneStage = 0; dinaAttempted = true; // fail closed; no cross-character spawn
+                } else {
                 bridge.WantCloneLook(lookPackages(cloneLook));
-                bridge.QueueSpawnPlayer(1, "ellie-seattle"); cloneStage = 2; cloneAt = now + 150;   // teleport at once: at the world origin she can fall out of the map
+                if (directDina && cloneLook == "dina-player") {
+                    bridge.HoldClonePackages();
+                    cloneStage = 7; cloneWaitStart = now; cloneAt = now + 200; bridge.QueueCloneLookCheck();
+                    Log("P2.3: waiting for Dina player packages before direct spawn");
+                } else { bridge.HoldClonePackages(); bridge.QueueSpawnPlayer(1, "ellie-seattle", false, expected); cloneStage = 2; spawnAskedAt = now; spawnDoneAt = 0; cloneAt = now + 30; }   // teleport at once: at the world origin she can fall out of the map
+                }
             }
-            else if (cloneStage == 2) { bridge.QueuePlayerBeside(1, 2.f); cloneStage = 3; cloneAt = now + 1500; }
-            else if (cloneStage == 3) { bridge.QueuePlayerLook(1, "ellie-seattle"); cloneStage = 4; cloneAt = now + 2000; cloneWaitStart = now; }
+            else if (cloneStage == 7) {
+                if (bridge.clonePackages_.Ready() && quiet.Ok(cloneSpawnQuietMs, cloneSpawnWaitTask) && !bridge.cloneApart_.load() && bridge.HasPlayer(0) && !bridge.HasPlayer(1) && (strict ? slotAvailable : !bridge.PlayerSlotHeld(1))) {
+                    Log("P2.3: Dina packages report loaded; requesting direct spawn");
+                    if (dinaIsolation) { dinaAttempted = true; dinaStarted = now; dinaSeen = false; dinaReport = 0; Log("P2.9: single isolated spawn; drive and combat disabled"); }
+                    bridge.WatchCloneSpawn();
+                    bridge.QueueSpawnPlayer(1, "dina-player", true, expected); cloneStage = 2; spawnAskedAt = now; spawnDoneAt = 0; cloneAt = now + 30;
+                } else if (now - cloneWaitStart > 90000) {
+                    Log("direct spawn prerequisites timed out");
+                    if (rcIdentity || dinaIsolation) { dinaAttempted = true; cloneStage = 0; Log("RC1: preload timeout; no fallback"); }
+                    else { cloneLook = "ellie-seattle"; cloneStage = 1; cloneAt = now + 500; }
+                } else { bridge.QueueCloneLookCheck(); cloneAt = now + 300; }
+            }
+            else if (cloneStage == 2) {
+                // The spawn runs on the game's side and arming the watch before it takes ~100 ms: looking for her before
+                // it answered gave her up while she was being born, and nobody placed her (2026-12-22 22:58:55).
+                if (bridge.spawnPending_) spawnDoneAt = 0; else if (!spawnDoneAt) spawnDoneAt = now;
+                const bool pair = bridge.HasPlayer(0) && (bridge.HasPlayer(1) || clonePresence.live.Live());
+                if (!pair && now - spawnAskedAt < 10000 && (!spawnDoneAt || now - spawnDoneAt < 1000)) { cloneAt = now + 30; continue; }
+                if (strict && (!bridge.HasPlayer(0) || (!bridge.HasPlayer(1) && !clonePresence.live.Live()))) {
+                    Log("clone: no live player pair after spawn, skipping placement and appearance checks");
+                    bridge.QueuePlayerTable();
+                    cloneStage = 0;
+                    dinaAttempted = true;
+                    player0Since = 0;
+                    continue;
+                }
+                bridge.QueuePlayerBeside(1, 2.f);
+                if (cloneLook == "dina-player") { bridge.QueueCloneLookCheck(); bridge.QueueCharacterInfo(1); }
+                cloneStage = dinaIsolation ? 0 : 3; cloneAt = now + (!isHost && cloneStart.fast ? 2000 : 30000); stageSeen = cloneStage; stageAt = now;
+            }
+            else if (cloneStage == 3) {
+                if (!bridge.HasPlayer(1) && !clonePresence.live.Live()) { cloneStage = 0; Log("P2.3: clone missing before body check"); }
+                else if (diagnosticSpawnLookOnly) {
+                    bridge.QueueCloneBody(1); cloneStage = 0;
+                    Log("P2.3: diagnostic spawn complete; no appearance swap requested");
+                } else if (cloneLook == "dina-player") {
+                    Log("P2.3: post-spawn Dina package check: %s", bridge.clonePackages_.Ready() ? "loaded" : "not all loaded");
+                    bridge.QueueCharacterInfo(0); bridge.QueueCharacterInfo(1);
+                    if (!rcIdentity && bridge.CloneUsesEllieSkeleton()) {
+                        Log("P2.3: observed Ellie checkpoint fingerprint matches; preparing recovery");
+                        bridge.WantCloneLook(lookPackages("ellie-seattle"));
+                        cloneStage = 8; cloneWaitStart = now; cloneAt = now + 1000;
+                    } else {
+                        cloneStage = 0;
+                        Log("P2.3: Ellie checkpoint fingerprint not verified; no appearance swap requested");
+                    }
+                } else if (bridge.cloneApart_.load() || sinceLevel < cloneSpawnQuietMs) { cloneAt = now + 1000; }
+                else if (!cloneStart.Dress(now - stageAt, bridge.clonePackages_.Ready())) { bridge.QueueCloneLookCheck(); cloneAt = now + 300; }
+                else {
+                    Log("P2.3: rebuilding Ellie after %.1f s (her files %s)", (now - stageAt) / 1000.f, bridge.clonePackages_.Ready() ? "loaded" : "not all loaded");
+                    bridge.QueueCloneBody(1); bridge.QueuePlayerLook(1, "ellie-seattle"); cloneStage = 4; cloneAt = now + cloneStart.CheckMs(); stageSeen = 4; stageAt = now;
+                }
+            }
+            else if (cloneStage == 8) {
+                if ((!bridge.HasPlayer(1) && !clonePresence.live.Live()) || now - cloneWaitStart > 90000) {
+                    cloneStage = 0; Log("P2.3: Ellie recovery cancelled (missing clone or timeout)");
+                } else if (bridge.clonePackages_.Ready() && !bridge.cloneApart_.load() && sinceLevel >= cloneSpawnQuietMs && (!cloneSpawnWaitTask || sinceTask >= cloneSpawnQuietMs)) {
+                    if (bridge.CloneUsesEllieSkeleton()) {
+                        cloneLook = "ellie-seattle";
+                        bridge.QueueEllieRecovery();
+                        cloneStage = 4; cloneAt = now + 15000;
+                        Log("P2.3: guarded Ellie recovery queued");
+                    } else { cloneStage = 0; Log("P2.3: skeleton changed; recovery cancelled"); }
+                } else { bridge.QueueCloneLookCheck(); cloneAt = now + 1000; }
+            }
             else if (cloneStage == 4) {
-                bridge.QueuePlayerShow(1);
-                if (cloneLook == "ellie-seattle") { cloneStage = 0; Log("clone: player 1 ready as 'ellie-seattle'"); }
-                else { bridge.QueuePlayerLook(1, cloneLook); cloneStage = 5; cloneAt = now + 1000; }
+                if (bridge.HasPlayer(1)) { bridge.QueuePlayerShow(1, !bridge.cloneApart_.load()); bridge.QueueCloneBody(1); if (!isHost && cloneStart.fast && !bridge.cloneApart_.load()) scheduleShows(now); }   // parts that arrive later are shown too
+                cloneStage = 0; Log("P2.3: Ellie rebuild check requested");
             }
-            else if (cloneStage == 5) {
-                bridge.QueueCloneLookCheck();
-                if (bridge.clonePkgsLoaded_) { bridge.QueuePlayerLook(1, cloneLook); cloneStage = 6; cloneAt = now + 2000; }
-                else if (now - cloneWaitStart > 90000) { cloneStage = 0; cloneLookPending = true; Log("clone: packages for '%s' still not loaded after 90 s; she stays Ellie for now, checking again every 10 s", cloneLook.c_str()); }
-                else cloneAt = now + 1000;
+            else { cloneStage = 0; }
+
+        }
+        if (dinaIsolation && dinaStarted) {
+            const bool present = bridge.HasPlayer(1);
+            const bool linked = isHost ? session.peerCount() > 0 : session.connected();
+            if (present && !dinaSeen) { dinaSeen = true; Log("P2.11: entity observed"); }
+            if (!linked || (!present && dinaSeen) || (!dinaSeen && now - dinaStarted >= 10000)) {
+                bridge.dinaMotion_ = false; SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0);
+                Log("P2.11: stopped at %llu ms; present %d held %d linked %d", static_cast<unsigned long long>(now - dinaStarted), int(present), int(bridge.PlayerSlotHeld(1)), int(linked));
+                bridge.QueuePlayerTable(); dinaStarted = 0; cloneStage = 0;
+            } else {
+                if (!dinaBaseline && present && now - dinaStarted >= 60000) {
+                    dinaBaseline = true; Log("P2.11: baseline complete; dinamove on available");
+                    bridge.QueueCharacterInfo(1); bridge.QueuePlayerTable();
+                }
+                if (bridge.dinaMotion_.load() && (!bridge.clonePackages_.Ready() || bridge.cloneApart_.load())) {
+                    bridge.dinaMotion_ = false; SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0); Log("P2.11: motion stopped (packages or section)");
+                }
+                if (now - dinaReport >= 1000) {
+                    dinaReport = now; bridge.QueueCloneLookCheck();
+                    Log("P2.11: elapsed %llu ms present %d held %d packages %d motion %d", static_cast<unsigned long long>(now - dinaStarted), int(present), int(bridge.PlayerSlotHeld(1)), int(bridge.clonePackages_.Ready()), int(bridge.dinaMotion_.load()));
+                }
             }
-            else { bridge.QueuePlayerShow(1, !bridge.cloneApart_.load()); scheduleShows(now); cloneStage = 0; Log("clone: player 1 ready as '%s'%s", cloneLook.c_str(), bridge.cloneApart_.load() ? " (hidden: partner in another section)" : ""); }
         }
         if (!isHost && mySlot && now - lastPackCheck >= 2000) {
             lastPackCheck = now;
             auto pack = bridge.CurrentWorldPack();
+            if (!inChapter(pack) && !setupPack.empty()) {
+                setupPack.clear();
+                pendingLook.clear();
+                selfRedressAt = 0;
+            }
             if (inChapter(pack) && pack != setupPack) { setupPartner(pack); selfRedressAt = 0; }
             else if (selfRedressAt && now >= selfRedressAt && inChapter(pack)) { selfRedressAt = 0; setupPartner(pack, true); }
         }
@@ -1355,7 +2179,10 @@ void CoopMain() {
             std::wstring url = L"http://" + Wide(updateHost) + L":8765/coop.dll?t=" + std::to_wstring(GetTickCount64());
             std::wstring tmp = dir + L"tlou2-coop\\coop.download.dll", cur = dir + L"tlou2-coop\\coop.dll";
             DeleteUrlCacheEntryW(url.c_str());
-            if (URLDownloadToFileW(nullptr, url.c_str(), tmp.c_str(), 0, nullptr) == S_OK) {
+            // No file server on the host (the usual case): skip at once. URLDownloadToFileW has no timeout and
+            // blocked this thread ~21 s per try, so the host timed the partner out every 10 s (2026-12-12).
+            const bool serverUp = TcpPortOpen(updateHost, 8765, 800);
+            if (serverUp && URLDownloadToFileW(nullptr, url.c_str(), tmp.c_str(), 0, nullptr) == S_OK) {
                 auto slurp = [](const std::wstring& f) { std::string b; if (FILE* h = _wfopen(f.c_str(), L"rb")) { char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof(buf), h)) > 0) b.append(buf, n); fclose(h); } return b; };
                 std::string a = slurp(tmp), b = slurp(cur);
                 // Written, not copied: CopyFile kept the download's timestamp and the loader, which
@@ -1380,8 +2207,13 @@ void CoopMain() {
         }
         if (now - lastStance >= 200) {
             lastStance = now; bridge.PollStance(); bridge.PollLookSwap();
-            if (!pendingLook.empty()) { bridge.StartLookSwap(pendingLook, lookPackages(pendingLook)); pendingLook.clear(); }
-            if (pendingCompanionOff) {
+            if (!deferSetup && !pendingLook.empty() && session.connected() && setupPack == bridge.CurrentWorldPack() &&
+                PartnerLookReady(bridge.HasPlayer(0), now, bridge.levelChangeAt_.load(), bridge.taskChangeAt_.load())) {
+                Log("autolook: player ready after load, requesting '%s'", pendingLook.c_str());
+                bridge.StartLookSwap(pendingLook, lookPackages(pendingLook));
+                pendingLook.clear();
+            }
+            if (pendingCompanionOff && !rcIdentity) {
                 pendingCompanionOff = false;
                 companionOff = true;
                 std::wstring mk = dir + L"tlou2-coop\\companion.off";
@@ -1394,7 +2226,7 @@ void CoopMain() {
                 SetSpeakerMap(fnv(who), fnv("player"));
                 Log("autolook: '%s' dialogue now plays from the player", who.c_str());
             }
-            if (companionOff && now - companionAt > 2000) { companionAt = now; bridge.QueueCompanionHidden(true); }
+            if (!rcIdentity && !dinaIsolation && companionOff && now - companionAt > 2000) { companionAt = now; bridge.QueueCompanionHidden(true); }
             if (!keepLoad.empty()) {
                 bool logIt = now - keepLoadLog > 3000;
                 if (logIt) keepLoadLog = now;
@@ -1408,7 +2240,7 @@ void CoopMain() {
         }
 
         if (now - lastLevelPoll >= 500) { lastLevelPoll = now; bridge.PollLevels(); bridge.PollTasks(); bridge.PollCinematic(); }
-        if (now - lastGesturePoll >= 100) { lastGesturePoll = now; bridge.PollGestures(); }   // own gesture for the state, clone sync, gesturelog
+        if (now - lastGesturePoll >= (bridge.gestureLog_ ? 50u : 100u)) { lastGesturePoll = now; bridge.PollGestures(); }   // own gesture for the state, clone sync, gesturelog
 
         if (faceWatchUntil && now >= faceWatchUntil) {
             faceWatchUntil = 0;
@@ -1438,6 +2270,7 @@ void CoopMain() {
             if (isHost) s += L"host - " + std::to_wstring(session.peerCount()) + L" partner(s)";
             else if (session.connected()) s += L"client - ping " + std::to_wstring(session.rttMs(0)) + L" ms";
             else s += L"connecting...";
+            if (mirror.enabled || mirror.deadline) s += Wide(" - Espejo: " + mirrorStatus);
             if (!bridge.features().localPlayer) s += L" - game link not mapped";
             OverlaySetStatus(s);
         }
@@ -1447,6 +2280,9 @@ void CoopMain() {
     HwWatchStop();
     if (!selfPuppet) bridge.ReleasePuppet();   // a reload keeps her; the new instance retakes her
     for (int i = 0; i < 20; ++i) Sleep(50);   // let the release run in a script call
+    stopFlight("shutdown");
+    if (probeActive) { ThrowIdDrain(true); probeActive=false; }
+    stopThrowId("shutdown");
     bridge.Shutdown();
     InputInjectRemove();
     MainThreadShutdown();

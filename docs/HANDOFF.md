@@ -1,9 +1,9 @@
 # TLOU2 LAN co-op mod: handoff (refreshed 2026-10-20, 06:15)
 
-Repo: `C:\Users\User\TLOU2 Co-op` (GitHub Awperati/tlou2-coop, private). Status below is as of commit `a501392` (both PCs ran `676f843` from 05:56).
+Historical repository reference omitted. Status below refers to the earlier source and is not the current project handoff.
 Game: `E:\Games\The Last of Us - Part II Remastered` (Steam, v1.0.10402.1014, Watchtower save "Capitol Hill").
-PC A = host (192.168.0.237, owner plays with a controller). PC B = partner (192.168.0.238, keyboard and mouse,
-SSH `ssh -i ~/.ssh/tlou2_pcb sharn@192.168.0.238`).
+PC A = host (192.0.2.1, owner plays with a controller). PC B = partner (192.0.2.1, keyboard and mouse,
+SSH `[historical machine-access command omitted]`).
 Full findings log: [ROADMAP.md](ROADMAP.md). Player guide: [PLAYING.md](PLAYING.md). Jump design: [design-jump.md](design-jump.md).
 
 ## 1. Where it stands

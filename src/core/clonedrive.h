@@ -99,6 +99,30 @@ inline void CameraLocatorFor(const Vec3& herPos, float yaw, float out[8], float 
     out[4] = 0.f; out[5] = std::sin(yaw * 0.5f); out[6] = 0.f; out[7] = std::cos(yaw * 0.5f);
 }
 
+// The same camera while they aim: it looks along their aim, up and down too, through her eyes, so what the game works
+// out from it (the point aimed at, the slope of her arms) comes from the line they aim along. `backwards`: the game's
+// cameras look along their own -Z; the caller learns which from this PC's own camera (CameraLooks).
+inline void AimLocatorFor(const Vec3& eye, float yaw, float pitch, bool backwards, float out[8], float back = 1.f) {
+    const float cp = std::cos(pitch);
+    out[0] = eye.x - std::sin(yaw) * cp * back; out[1] = eye.y - std::sin(pitch) * back; out[2] = eye.z - std::cos(yaw) * cp * back; out[3] = 1.f;
+    const float y = (backwards ? yaw + 3.14159265f : yaw) * 0.5f, x = (backwards ? pitch : -pitch) * 0.5f;   // turn about Y, then about its own X
+    out[4] = std::cos(y) * std::sin(x); out[5] = std::sin(y) * std::cos(x); out[6] = -std::sin(y) * std::sin(x); out[7] = std::cos(y) * std::cos(x);
+}
+// Where a rotation takes +Z.
+inline Vec3 LocatorZ(const float q[4]) {
+    return {2.f * (q[0] * q[2] + q[3] * q[1]), 2.f * (q[1] * q[2] - q[3] * q[0]), 1.f - 2.f * (q[0] * q[0] + q[1] * q[1])};
+}
+// +1 the camera looks along its +Z, -1 along its -Z, 0 cannot tell (the two are not on one line).
+inline int CameraLooks(const float q[4], const Vec3& aim) {
+    const Vec3 z = LocatorZ(q); const float d = z.x * aim.x + z.y * aim.y + z.z * aim.z;
+    return d > 0.8f ? 1 : d < -0.8f ? -1 : 0;
+}
+// Slope of a line between two joints, up positive.
+inline float Slope(const Vec3& from, const Vec3& to) {
+    const float x = to.x - from.x, z = to.z - from.z;
+    return std::atan2(to.y - from.y, std::sqrt(x * x + z * z));
+}
+
 // Broken clone positions (10-20 07:20): a spot within 1 m of the world origin is an unset transform, and a clone
 // more than 50 m from her partner is falling or stuck, not walking behind.
 inline bool NearOrigin(const Vec3& p) { return std::fabs(p.x) < 1.f && std::fabs(p.y) < 1.f && std::fabs(p.z) < 1.f; }
@@ -109,6 +133,45 @@ inline bool SpotSane(const Vec3& p) {
     auto ok = [](float v) { return std::isfinite(v) && std::fabs(v) < 100000.f; };
     return ok(p.x) && ok(p.y) && ok(p.z);
 }
+// A small animation-frame transform is not a world position when the last
+// world position was far from the origin. Allow genuine gameplay near zero.
+inline bool WorldSpotUsable(const Vec3& p, const Vec3* reference = nullptr) {
+    if (!SpotSane(p)) return false;
+    if (!reference || !SpotSane(*reference)) return true;
+    auto norm2 = [](const Vec3& v) { return v.x*v.x + v.y*v.y + v.z*v.z; };
+    return !(norm2(p) < 25.f && norm2(*reference) > 2500.f);
+}
+
+// Our own player's position reads as zero for an instant while the game moves the player in memory (test 13: that zero
+// sent the clone to the world origin, and the game dropped her). For up to half a second the last good reading stands.
+struct OwnSpotGuard {
+    static constexpr unsigned long long kHoldMs = 500;
+    Vec3 last{};
+    unsigned long long at = 0;
+    bool Bad(unsigned long long now, const Vec3& p) {
+        if (at && now - at <= kHoldMs && !WorldSpotUsable(p, &last)) return true;
+        last = p; at = now ? now : 1;
+        return false;
+    }
+};
+
+// Distance alone must persist before hiding a clone. Explicit section changes
+// are handled separately and remain immediate. Invalid samples break the run.
+struct PartnerDistanceGuard {
+    bool isFar_ = false;
+    unsigned long long since = 0;
+    bool pending = false;
+    bool Update(unsigned long long now, float distance, float limit, bool valid = true) {
+        if (limit <= 0.f) { isFar_ = pending = false; return false; }
+        if (!valid || !std::isfinite(distance)) { pending = false; return isFar_; }
+        if (isFar_) { if (distance <= limit * 0.67f) isFar_ = false; pending = false; }
+        else if (distance <= limit) pending = false;
+        else if (!pending) { pending = true; since = now; }
+        else if (now - since >= 1500) { isFar_ = true; pending = false; }
+        return isFar_;
+    }
+};
+
 inline bool CloneSpotBroken(const Vec3& clone, const Vec3& partner) {
     float dx = clone.x - partner.x, dy = clone.y - partner.y, dz = clone.z - partner.z;
     return NearOrigin(clone) || dx * dx + dy * dy + dz * dz > 50.f * 50.f;

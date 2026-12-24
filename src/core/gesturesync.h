@@ -17,12 +17,13 @@ struct GestureSync {
     // - Starts each partner gesture once, when it begins (or when we first see it).
     // - Only while the partner stands: idle gestures play standing; a moving partner's layer-1
     //   gesture (door push, pickup reach) is driven on the clone by her own move instead.
+    //   A medkit is used on the move too, and its gesture is hers alone to show (healing).
     // - Not if she already plays that very gesture.
     // - The same id again starts again once the partner's gesture ended in between (sent as 0).
-    uint64_t Update(uint64_t partner, bool partnerMoving, uint64_t cloneNow, bool enabled = true) {
+    uint64_t Update(uint64_t partner, bool partnerMoving, uint64_t cloneNow, bool enabled = true, bool healing = false) {
         if (!partner) { played = 0; return 0; }
         if (partner == played) return 0;
-        if (!enabled || partnerMoving) return 0;   // not marked played: starts if they stop while it still runs
+        if (!enabled || (partnerMoving && !healing)) return 0;   // not marked played: starts if they stop while it still runs
         played = partner;
         return cloneNow == partner ? 0 : partner;
     }

@@ -6,6 +6,7 @@
 #include <share.h>
 #include <mutex>
 #include <utility>
+#include <deque>
 
 namespace coop {
 
@@ -13,6 +14,7 @@ namespace {
 FILE* g_file = nullptr;
 std::mutex g_mu;
 bool g_capture = false;
+std::deque<std::string> g_recent;
 std::vector<std::string> g_lines;
 }
 
@@ -41,6 +43,8 @@ void Log(const char* fmt, ...) {
     OutputDebugStringA(line);
     std::lock_guard lk(g_mu);
     if (g_file) { fputs(line, g_file); fflush(g_file); }
+    g_recent.emplace_back(line);
+    if (g_recent.size() > 120) g_recent.pop_front();
     if (g_capture && g_lines.size() < 2000) g_lines.emplace_back(line);
 }
 
@@ -49,6 +53,11 @@ void LogCapture(bool on) { std::lock_guard lk(g_mu); g_capture = on; if (!on) g_
 std::vector<std::string> LogTakeLines() {
     std::lock_guard lk(g_mu);
     return std::exchange(g_lines, {});
+}
+
+std::vector<std::string> LogRecentLines() {
+    std::lock_guard lk(g_mu);
+    return {g_recent.begin(), g_recent.end()};
 }
 
 void LogClose() {

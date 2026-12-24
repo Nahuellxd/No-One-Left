@@ -1,9 +1,14 @@
+#include "core/flightwire.h"
+#include "core/protocol.h"
+#include "core/shotray.h"
+#include <optional>
 // Runs work inside the game's own job fibers.
 // Engine code reads per-fiber context from TEB FiberData; on any other thread
 // (our thread, the window thread) that is 0x1E00 and the engine faults.
 // We replace GetPlayer(), which game jobs call every frame, with an exact
 // re-implementation that first drains our queue when called on a fiber.
 #pragma once
+#include "core/throwimpact.h"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -17,6 +22,8 @@ namespace coop {
 // getPlayer: start of GetPlayer(); playerHandle: the {ptr,id} global it reads.
 bool FiberHookInstall(uintptr_t getPlayer, uintptr_t playerHandle);
 void FiberHookRemove();
+bool SpawnInitHookInstall(uintptr_t target);
+void SetDinaSpawnOverride(bool on);
 // Heavy tasks run only from GameTaskGraphMgr::Update (game-logic phase).
 bool PhaseHookInstall(uintptr_t taskUpdate);
 // Script-owned commands (npc-move-to, script modes) run inside a real native call,
@@ -55,6 +62,12 @@ bool ActiveUpdateHookInstall(uintptr_t target);
 void NativeTraceStart(uint64_t sid);
 std::vector<std::pair<uintptr_t, uint32_t>> NativeTraceDump();
 std::string ActiveUpdateCounts();
+// Player 1 without the Move part of her update until `until` (GetTickCount64; 0 = normal), only the part every state
+// shares: what our own body runs while its backpack is open. False if the exe does not hold the code that was read.
+bool MoveHoldInstall();
+void MoveHold(unsigned long long until);
+void MoveHoldTrace(int frames);                    // note her action queue in the next frames
+void MoveHoldLog();                                // write down what was noted
 // Clone drive: write this world stick into player 1 before each Active::Update (needs the hook).
 void SetCloneWorldStick(bool on, float x, float z);
 void SetCloneAimHeld(bool on);   // combat sync: player 1's joypad aim bytes before her update
@@ -79,6 +92,9 @@ uint32_t CamAssistSkips();
 uint32_t CamAssistFaults();
 bool CamLocatorHookInstall(uintptr_t target);
 void SetCloneCameraLocator(bool on, const float loc[8]);
+void AimTrace(bool on);            // note who asks for our aim and camera, and for hers
+void AimTraceLog(bool counts);     // write it down, and the code of one new caller
+bool OwnCameraRotation(float (&q)[4]);   // game fiber, needs the locator hook
 uint32_t CloneCameraAnswers();   // access violations caught in the camera assist (removed clone)
 bool CamPickHookInstall(uintptr_t target);
 bool CloneAimHooksInstall(uintptr_t dirFn, uintptr_t rayFn);
@@ -93,12 +109,59 @@ bool AttackHooksInstall(uintptr_t sendAttack, uintptr_t postAttack, uintptr_t ha
 void SetCombatRules(const CombatRules& r);
 void SetAttackLogAll(bool on);   // also record attacks between non-players (research)
 std::vector<AttackRecord> TakeAttackRecords(uint32_t* dropped);
-void AttackCounts(uint32_t out[4]);   // totals by AttackVerdict since load
+void AttackCounts(uint32_t out[6]);   // totals by AttackVerdict since load
+// An attack on something that is not a player, by our player (clone = false) or by the clone (true: only if it is an
+// enemy may it go on). The handler calls `pass` for the game's own work and returns its result, or 0 to drop it.
+using EnemyAttackFn = uint64_t (*)(uint64_t info, uint64_t target, const char* name, bool clone, bool posted, uint32_t kind, AttackPassFn pass);
+// Fire on the clone: `burn` calls `pass` with the same arguments and puts her health back.
+using CloneBurnFn = void (*)(uint64_t player, uint64_t event, uint64_t info, CloneBurnPassFn pass);
+void SetAttackHandlers(EnemyAttackFn enemy, CloneBurnFn burn);
+bool OwnPlayerBurning(unsigned long long now);   // fire hurt our player in the last 700 ms
+void SetCloneBurning(bool on);
 // Own throws (core/weaponsync.h): FastGrenadeController::Release (rva 0xB8D9A0) and the throw-object launch
 // (0xD1E150) count throws per player index (0 or 1).
 bool ThrowHooksInstall(uintptr_t release, uintptr_t launch);
+enum class ThrowReport { Path, Candidate, Source, Step };
+void ThrowRoutineReport(ThrowReport mode);
+bool ThrowIdBegin(bool flight = false);
+std::optional<FlightWire> ThrowFlightSample(uint64_t section,uint64_t now);
+void ThrowIdDrain(bool end);
+// Flight capture only: first measured contact of an object thrown by the clone (core/throwimpact.h), once each.
+std::optional<ThrowImpact> TakeCloneImpact();
+std::optional<ThrowImpact> TakeOwnImpact();
+void SetThrowPlayers(uintptr_t own, uintptr_t clone);   // every tick: whose launch is whose (core/throwowner.h)
+void ThrowProbe(bool on);      // `prueba`: write down each launch and the object thrown
+bool ThrowProbing();
+std::optional<ThrowLanding> OwnThrowLanding(unsigned maxAgeMs);   // our last launch, as the game computed it (core/throwland.h)
+void SetPartnerLanding(const ThrowLanding& l);   // theirs: the clone's next launch goes there
+// The line of each bullet (core/shotray.h): ours is noted as the game works it out, hers is replaced by the partner's.
+bool FireRayHookInstall();
+void SetExactShots(bool on);
+ShotRayLog& OwnShotRays();
+ShotRayBook& PartnerShotRays();
+struct CloneShotNote { uint8_t seq = 0; bool replaced = false; float fromOff = 0, degOff = 0; Vec3 from, dir; };
+bool TakeCloneShotNote(CloneShotNote& out);   // one per bullet of hers, for the log
+// Called after each update of player 0 (ours) and 1 (the clone), every frame.
+void SetAfterUpdate(void (*fn)(uintptr_t player, int index));
+void SetBeforeUpdate(void (*fn)(uintptr_t player, int index));   // player 1 only, right before her own update
+void LogNextStepCode();
+void PlaceWatchStart(uintptr_t place);   // mod thread
+void PlaceWatchTick();                   // mod thread
+bool OwnAimRay(float (&out)[6], unsigned maxAgeMs);   // the game's last aim ray for our own player: start, direction
+// Logs the first bytes of a few named natives (read only), to settle how they are called.
+void LogNativeCode(uintptr_t player);
+// Who takes the clone away: armed before her spawn, followed until she is gone. All on the mod's own thread.
+void DeathWatchArm(uintptr_t registry, uintptr_t removeWant, uintptr_t playerTable);
+void DeathWatchFollow(uintptr_t node, bool present);
+uint64_t MissingWishesSafe(uintptr_t registry, const uint64_t* sids, size_t n);   // core/wishhold.h; unreadable: none missing
+bool RegionHookInstall(void (*after)());   // runs after the game's per-frame region check, on its thread
+void FaultWatchStart();
+void FaultWatchStop();
+void FaultWatchLog();   // the mod's own thread
 uint32_t PlayerThrows(int index);
 void ThrowHookHits(uint32_t& release, uint32_t& launch);   // raw hook calls (any player), research
+// Callback context only (not projectile ownership): release/launch x slot0/slot1/unresolved.
+void ThrowContextHits(uint32_t (&out)[2][3]);
 // Reload-proof trampoline memory: the same slot for the same hooked address in every instance.
 uint8_t* TrampolineSlot(uintptr_t target);
 size_t TrampolineSlotsUsed();
@@ -108,7 +171,8 @@ bool EdgeLogoutHookInstall(uintptr_t target, uintptr_t ownerOf);
 bool LoadRequestHookInstall(uintptr_t target, void (*onRequest)(unsigned mode));   // game load requests (sub_141B6F4D0)   // NearbyEdgeMgr::NotifyFeatureDbLogout guard
 bool CommandGroupHooksInstall(uintptr_t push, uintptr_t pop);
 // GetPlayer() returns this player on the calling thread until reset with 0.
-void SetPlayerOverride(uintptr_t player);
+void SetPlayerOverride(uintptr_t player);   // 0: back to this PC's own player
+void SetOwnPlayerSource(uintptr_t (*fn)());  // who GetPlayer() is while our queued work runs
 // Player 1's facing, written around her Player::Active::Update each frame (yaw in radians).
 void SetCloneFacing(bool on, float yaw, uint32_t rotOffset);
 uint32_t CommandGroupSkips();
