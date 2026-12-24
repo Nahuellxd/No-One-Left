@@ -1,5 +1,7 @@
 # Playing TLOU2 Co-op
 
+> Guía del proyecto original. Para instalar y jugar esta versión, ver el [README](../README.md).
+
 Two PCs, each with its own copy of *The Last of Us Part II Remastered*. One PC is the **host**: its story is the
 one you both play. The other is the **partner**. On each PC, your partner shows up as a second player in their
 character's look.
@@ -28,7 +30,7 @@ character's look.
 
 3. Load your save on the host. The partner finds the host on its own and joins.
 4. If the partner can't find the host:
-   - set `HostAddress` in the partner's `coop.ini` to the host PC's IP address (for example `192.168.0.237`);
+   - set `HostAddress` in the partner's `coop.ini` to the host PC's IP address (for example `192.0.2.1`);
    - allow the game through Windows Firewall on the host (UDP port 47820);
    - with a VPN such as Mullvad, turn on its "Local network sharing" option.
 
@@ -90,7 +92,6 @@ partner's log as `tlou2-coop.partner.log`.
 
 ## Good to know
 
-- The partner's game updates the mod by itself from the host (LAN only).
 - In cutscenes and scripted moments the real story companion takes over, then your partner continues from
   where she ended up.
 - If you fall far behind, hold T (or Back on a controller) to teleport to the other player.

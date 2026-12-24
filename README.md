@@ -1,76 +1,118 @@
-# TLOU2 Co-op
+# No One Left
 
-LAN co-op for *The Last of Us Part II Remastered* (PC). Two players play the story at once.
-How to play, on a LAN or over the internet: [docs/PLAYING.md](docs/PLAYING.md).
-Player 2 takes the chapter's companion: Dina, Lev, Jesse, and so on.
-Fall too far behind and you **hold T** (or Back on a controller) to teleport to your partner, Dying Light style.
+**Cooperativo para dos jugadores en la Historia de *The Last of Us Part II Remastered* (PC).**
+Una persona juega con Ellie y es la anfitriona; la otra se une desde su propia PC y es Dina. Cada una ve a la otra moverse,
+apuntar, disparar y pelear dentro de su partida, por red local o por una VPN.
 
-> **Status: early, not released.** The network layer, teleport rules, roster, overlay and loader work and are tested.
-> The game link works in tests on the Steam build `67ED75F7`: player position and teleport, the companion puppet and
-> spawning a companion are verified in game; world sync, checkpoint sync and the relay are partly built.
-> See [docs/ROADMAP.md](docs/ROADMAP.md). Offsets were compared with NdGameSdk: [docs/ndgamesdk-check.md](docs/ndgamesdk-check.md).
+> **Fork de [Awperati/tlou2-coop](https://github.com/Awperati/tlou2-coop).** La base del mod (cargador, red, puente con el juego)
+> es de Awperati. Este fork la continúa con foco en Ellie + Dina y en que las dos PC vean lo mismo.
 
-## Install
-
-1. Build (below).
-2. In the game folder, next to `tlou-ii.exe`, make a `tlou2-coop` folder. Copy the files from `config` into it,
-   plus `build\coop.dll`, `build\coop_inject.dll` and `build\coop_launcher.exe`. (`deploy.cmd` does all of this.)
-3. Host: set `Mode = host` in `tlou2-coop\coop.ini`. Partner: `Mode = client`.
-4. Run `tlou2-coop\coop_launcher.exe`, before or after starting the game. It waits for the game, attaches the
-   mod about 8 s after the game window appears, and keeps watching so a restarted game gets it again.
-   Close the launcher window to stop attaching; a game it already attached keeps the mod until it exits.
-5. Play in **borderless or windowed** mode so the prompt overlay shows.
-
-Old way: `build\version.dll` next to `tlou-ii.exe` makes the game load the mod by itself, with no launcher
-(`set COOP_AUTOLOAD=1` before `deploy.cmd`). Don't use both: the launcher skips a game that already has the mod.
-
-Uninstall: delete the `tlou2-coop` folder (and `version.dll` if you used the old way).
-
-## Settings ([config/coop.ini](config/coop.ini))
-
-| Setting | What it does |
+| | |
 |---|---|
-| `HostAddress` | Leave empty to find the host on the LAN automatically |
-| `Character` | Who you play when the chapter has no story companion (`random` allowed) |
-| `HoldKey`, `HoldPad` | Teleport key and controller button |
-| `HoldSeconds`, `FarDistance` | How long to hold, and how far before the prompt shows |
-| `PressInsteadOfHold` | One press instead of a hold |
-| `SpeakPrompts`, `SoundCues` | Spoken prompts and sound cues |
+| **Versión** | 8.1 (24/12/2026) |
+| **Estado** | Experimental. Se juega de a dos, con fallos |
+| **Juego** | The Last of Us Part II Remastered, Windows, parche 1.6 (ejecutable `687DF976`) |
+| **Jugadores** | 2, cada uno con su copia del juego |
+| **Probado en** | Capitol Hill (Seattle, día 1). Solo capítulos donde la compañera es Dina |
+| **Descarga** | [Mod completo 8.1](descargas/No-One-Left-v8.1.zip) · [solo el parche](descargas/No-One-Left-v8.1-parche.zip) |
 
-Chapter-to-companion mapping and character loadouts are in [config/roster.ini](config/roster.ini).
+## Progreso
 
-## Build
+**✅ Visto en partidas reales entre dos PC**
 
-Needs Visual Studio 2022 Build Tools with C++.
+- Conexión, reconexión y aparición del compañero.
+- Movimiento fluido, sin teletransportes a la vista.
+- Mochila: apertura, espera y cierre visibles en las dos PC.
+- Cambio de arma, apuntado en cualquier dirección y disparos.
+- Lanzables: tiro rápido y apuntado, al mismo lugar.
+- Agarre de un enemigo y disparos mientras se lo sostiene (visto en la PC del compañero en la 8; después el juego se cerró).
 
-```bat
-build.cmd
-```
+**🧪 Programado, falta confirmarlo de a dos**
 
-This builds `build\version.dll`, runs the unit tests, and builds `coop_lan_sim.exe`.
+- Que el juego ya no se cierre después de un agarre (lo que corrige la 8.1).
+- Eliminación en sigilo completa y golpes que conectan en el enemigo que ve el otro.
+- Vendaje visible, esquives y quemaduras del compañero.
+- Puertas que se abren en las dos PC.
+- Cuerpos en el mismo lugar. Algunos los borra el propio juego, también en la PC de quien los mató.
 
-## Test the network without the game
+**⛔ Todavía no**
 
-```bat
-build\coop_lan_sim.exe host
-build\coop_lan_sim.exe client
-```
+- Objetos: lo que junta uno no desaparece para el otro.
+- La Dina de la historia sigue apareciendo además del compañero.
+- Los enemigos piensan por separado en cada PC y el mod los acomoda: pueden dar saltos cortos.
+- Capítulos sin Dina, otros acompañantes, escenas y reinicios de a dos: sin comprobar.
 
-Run them on one PC or two on the same LAN. The client wanders off, holds teleport, and lands behind the host.
+El detalle de cada versión está en [docs/CAMBIOS.md](docs/CAMBIOS.md).
 
-## Layout
+## Instalación
 
-| Path | Contents |
+Los dos hacen lo mismo, cada uno en su PC y con el juego cerrado.
+
+1. **Copia de seguridad:** guarden una copia de sus partidas. El compañero puede saltar de sección para alcanzar al anfitrión.
+2. Bajen [No-One-Left-v8.1.zip](descargas/No-One-Left-v8.1.zip) y descomprímanlo.
+3. Copien la carpeta `tlou2-coop` junto a `tlou-ii.exe`:
+   - quien juega con Ellie, la de `1-ANFITRION`;
+   - quien juega con Dina, la de `2-AMIGO`.
+4. Si no están en la misma casa, conéctense a la misma VPN (Radmin VPN, ZeroTier o Tailscale).
+
+**¿Ya tenían el mod?** Alcanza con [el parche](descargas/No-One-Left-v8.1-parche.zip): reemplacen `coop.dll` dentro de `tlou2-coop`. El `coop.ini` no se toca.
+Las dos PC tienen que tener la misma versión.
+
+## Cómo jugar
+
+1. Abran el juego normalmente, **no** como administrador, en ventana o sin bordes.
+2. Abran `tlou2-coop\coop_launcher.exe` y déjenlo abierto. Tiene que decir `attached`.
+3. Si Windows pregunta, permitan el juego en redes privadas. El anfitrión usa el puerto UDP 47820.
+4. El anfitrión carga su partida y el compañero carga el mismo capítulo, lo más cerca posible.
+5. El otro aparece solo a los pocos segundos.
+
+Mantengan el juego al frente: detrás de otra ventana, el compañero no se mueve bien.
+
+| Tecla | Qué hace |
 |---|---|
-| `src/core` | Game-free code: protocol, UDP session, teleport, roster, INI |
-| `src/mod` | The DLL: loader proxy, game bridge, overlay, main loop |
-| `config` | `coop.ini`, `roster.ini`, `offsets.ini` |
-| `tests`, `tools` | Unit tests, LAN simulator, IDA scripts |
+| Mantener `T` (o *Back* en el mando) | Ir junto al compañero |
+| `F9` | Ir a la sección del compañero |
 
-No game files are in this repo. You need your own copy of the game.
+Si el compañero no encuentra al anfitrión, escribe su IP una sola vez en `tlou2-coop\coop.ini`, en `HostAddress`. Después el mod la recuerda.
 
-## Licence
+## Si algo falla
 
-Copyright (C) 2026 Awperati.
+| Problema | Qué probar en `coop.ini` (los dos) |
+|---|---|
+| Se cierra cuando aparece el compañero | `FastStart = false` |
+| Se cierra al abrir una puerta | `Doors = false` |
+| Se cierra al disparar | `ExactShots = false` |
+| Se cierra al pelear los dos contra el mismo enemigo | `ShowPartnerHits = false` |
+| El compañero corre mal | `Sprint = false` |
+| No quiero que me queme su molotov | `FriendlyFlames = false` |
 
-This project is licensed under the GNU General Public License v3.0 (see LICENSE). Versions before 22 Dec 2026 had no licence (all rights reserved). Forks and redistributions must stay open source under the GPL-3.0 and keep this notice.
+Para informar un fallo sirven los `tlou2-coop.log` de **las dos** PC (están junto a `tlou-ii.exe`), la hora y qué estaban haciendo.
+Los registros incluyen direcciones de red: no los publiquen.
+
+**Desinstalar:** con el juego cerrado, borren la carpeta `tlou2-coop`.
+
+## Compilar
+
+- **Windows:** `build.cmd`, con Visual Studio 2022 Build Tools (C++).
+- **Linux:** `LLVM_MINGW=/ruta/a/llvm-mingw tools/build-win64-llvm.sh`. Así se compilan las versiones publicadas.
+- Para jugar usen los `coop.ini` y `offsets.ini` de `config/para-dos-PCs`: los de `config` traen apagadas partes del cooperativo.
+
+En la 8.1 pasan los 42 programas de prueba, con 2508 comprobaciones en el principal. Prueban la lógica y la red, no el juego.
+
+| Carpeta | Contenido |
+|---|---|
+| `src/core` | Lógica sin el juego: red, movimiento, combate, lanzables, mochila |
+| `src/mod` | `coop.dll`: conexión con el juego |
+| `src/launcher`, `src/loader` | Lo que carga el mod |
+| `config` | Configuración |
+| `tests`, `tools` | Pruebas, simulador de red y herramientas |
+| `docs` | Cambios, notas técnicas y documentos del proyecto original |
+| `descargas` | El mod listo para instalar |
+
+## Licencia y créditos
+
+- Proyecto original: **[tlou2-coop](https://github.com/Awperati/tlou2-coop)**, Copyright (C) 2026 Awperati.
+- Este fork modifica ese código desde diciembre de 2026 y se distribuye, como el original, bajo la
+  **[GNU GPL v3.0](LICENSE)**. Quien lo redistribuya tiene que mantener el código abierto y estos avisos.
+
+Mod de aficionados, sin relación con Naughty Dog ni con Sony. No incluye archivos del juego: cada jugador necesita su copia.

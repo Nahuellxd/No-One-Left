@@ -8,6 +8,7 @@ namespace coop {
 
 class Ini {
 public:
+    void set(const std::string& section, const std::string& key, const std::string& value) { data_[section][key] = value; }   // both lower case
     bool LoadFile(const std::string& path);
     void LoadText(const std::string& text);
 

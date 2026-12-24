@@ -4,7 +4,9 @@
 #pragma once
 #include "core/clocksync.h"
 #include "core/protocol.h"
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <map>
 #include <deque>
 #include <cstdint>
@@ -31,13 +33,14 @@ public:
         std::function<void(const Welcome&)> onWelcome;
         std::function<void(const std::string& reason)> onRejected;
         std::function<void(uint8_t slot, const PlayerState&)> onPlayerState;
+        std::function<void(uint8_t slot, const FlightWire&)> onFlightSample;
         std::function<void(uint8_t slot, const InputFrame&)> onInput;
         std::function<void(const Objective&)> onObjective;
         std::function<void(uint8_t slot)> onTeleportRequest;
         std::function<void(const TeleportTo&)> onTeleportTo;
         std::function<void(uint8_t slot, CharacterId)> onCharacterSelect;
         std::function<void(uint8_t slot, const WorldEvent&)> onWorldEvent;
-        std::function<void(const std::vector<EnemyState>&)> onEnemyStates;
+        std::function<void(const std::vector<EnemyState>&, uint32_t epoch)> onEnemyStates;   // epoch 0: an old host
         std::function<void(uint8_t slot, const EnemyDamage&)> onEnemyDamage;
         std::function<void(const CheckpointEvent&)> onCheckpointWritten;
         std::function<void(uint8_t slot, const RestartEvent&)> onCheckpointRestart;
@@ -66,14 +69,27 @@ public:
 
     // Host: to every client. Client: to host.
     void SendPlayerState(const PlayerState& s);
+    void SendFlightSample(const FlightWire& s);
     void SendInput(const InputFrame& in);
     void SendObjective(const Objective& o);                 // host only
     void SendTeleportRequest();                             // client only
     void SendTeleportTo(uint8_t slot, const TeleportTo& t); // host only
     void SendCharacterSelect(CharacterId c);
     void SendWorldEvent(const WorldEvent& e);
-    void SendEnemyStates(const std::vector<EnemyState>& v);   // host only; split into packets
-    void SendEnemyDamage(const EnemyDamage& d);               // client only
+    void SendEnemyStates(const std::vector<EnemyState>& v, uint32_t epoch = 0);   // split into packets; a client sends the places of the enemies it owns
+    void SendEnemyDamage(const EnemyDamage& d);               // legacy client route
+    // Local provenance only. Capture at creation, never when draining staged work.
+    class DamageOrigin {
+    public:
+        explicit operator bool() const { return static_cast<bool>(marker_); }
+    private:
+        friend class Session;
+        std::shared_ptr<const uint8_t> marker_;
+    };
+    // Safe for a producer thread while this Session is alive.
+    DamageOrigin CaptureDamageOrigin() const;
+    // Called on the Session owner thread, like Poll and other sends.
+    bool SendEnemyDamageFrom(const DamageOrigin& origin, const EnemyDamage& d);
     void SendCheckpointWritten(const CheckpointEvent& e);     // host only
     void SendCheckpointRestart(const RestartEvent& e);        // host: to all; client: to host
     void SendPaused(const PauseEvent& e);                     // host: to all; client: to host
@@ -119,6 +135,8 @@ private:
     void dropPeer(uint8_t slot);
     Announce makeAnnounce() const;
 
+    // In-flight origins keep old markers alive, so identity cannot be recycled.
+    std::shared_ptr<const uint8_t> damageOrigin_{}; // C++20 atomic shared_ptr free functions only.
     Role role_ = Role::None;
     uintptr_t sock_ = ~uintptr_t(0);
     uintptr_t discoSock_ = ~uintptr_t(0);

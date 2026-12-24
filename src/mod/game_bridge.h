@@ -3,16 +3,39 @@
 // so new reverse-engineering results drop in without a rebuild.
 // Each feature reports whether it is mapped; unmapped features are no-ops.
 #pragma once
+#include "core/throwcue.h"
+#include "core/throwdiag.h"
+#include "core/quickthrow.h"
 #include "core/gesturesync.h"
+#include "core/healwatch.h"
 #include "core/config.h"
 #include "core/protocol.h"
+#include "core/glide.h"
+#include "core/sprintfollow.h"
+#include "core/doorsync.h"
+#include "core/enemydeath.h"
+#include "core/enemy_report_outbox.h"
 #include "core/clonedrive.h"
+#include "core/clonecontext.h"
+#include "core/clonestart.h"
+#include "core/enemyscene.h"
+#include "core/storydina.h"
 #include "core/combatsync.h"
+#include "core/npccombat.h"
+#include "core/baggraph.h"
+#include "core/bag_phase_sample.h"
+#include "core/bagmotion.h"
+#include "core/bagreceiver.h"
 #include "core/traversal.h"
 #include "core/combat.h"
 #include "core/weaponsync.h"
 #include <atomic>
 #include <map>
+#include <memory>
+#include "core/lookguard.h"
+#include "core/wishhold.h"
+#include "core/meleepair.h"
+#include "core/healreplay.h"
 #include <mutex>
 #include <optional>
 #include <set>
@@ -38,6 +61,14 @@ public:
 
     // Companion (M3). Both run on a game fiber and log what they find.
     void QueueBuddyReport();
+    void QueueStoryDina(std::optional<Vec3> host, bool correct);
+    std::optional<Vec3> TakeStoryDina();
+    std::mutex storyMu_;
+    std::optional<Vec3> storySample_;
+    uint64_t storyAt_ = 0;
+    std::atomic<uint64_t> storyQuietAfter_{0};
+    StoryDrift storyDrift_;
+    std::atomic<bool> storyActive_{false};
     void QueueBuddyTeleport(const Vec3& pos, float yaw);
 
     // Levels (M4): poll LevelMgr's loaded-level list and log loads/unloads.
@@ -103,6 +134,9 @@ public:
     // shots replayed by its stand-in NPC (the buddy on the host, the host body on the partner).
     void PollFiring();
     void MirrorShots(const std::string& npc, uint64_t target, int n);
+    // The other player's weapon on the stand-in NPC (core/npccombat.h): draws a gun or the melee weapon, reloads.
+    void MirrorNpcCombat(const std::string& npc, uint8_t slot, const CombatWire& w);
+    std::map<uint8_t, NpcCombatMirror> npcCombat_;
     ShotCounter shotCounter_;
     std::atomic<bool> firing_{false}, firingQueued_{false};
     std::atomic<float> aimYaw_{0}, aimPitch_{0};   // our aim direction (PollFiring)
@@ -149,13 +183,14 @@ public:
     float selfOffset_ = 0.f;   // 0 = exact spot, needs noFade_
     unsigned long long lastAimAt_ = 0, lastFaceAt_ = 0;
     bool aimingNow_ = false;
+    uint64_t lastWeaponUpAt_ = 0;   // aiming partner: npc-weapon-up is re-sent every second
     // Make every attachable in the world visible again (undo a bad hide).
     void QueueShowAllAttachables();
     void QueueAttachOwners();
     std::atomic<bool> cloneRespawnReq_{false};
     bool PartnerFar();        // reported spot > [clone] FarMetres from this PC's own player
     float cloneFarMetres_ = 150.f;
-    bool partnerFar_ = false;
+    PartnerDistanceGuard partnerDistance_;
     void StartCollisionTest();
     void QueueFacePartner();
     unsigned long long collTestUntil_ = 0, lastClosePosLog_ = 0;
@@ -188,14 +223,25 @@ public:
     void QueueRemoteBody(const std::string& spawner, const std::string& look);
     // M6 enemy sync, keyed by spawner-name FNV ids. Host: QueueEnemySnapshot collects
     // health/death of every spawned "npc-" spawner; TakeEnemyOut hands it to the session.
-    // Partner: ApplyEnemyStates follows the host and reports local damage via TakeDamageOut.
+    // Partner: ApplyEnemyStates follows the host and stages origin-bound client reports.
     // partner = true: the partner's own scan. Enemies alive here that the host never listed
     // are reported (kReportSpawned) so the host spawns them too.
-    void QueueEnemySnapshot(bool partner = false);
-    std::vector<EnemyState> TakeEnemyOut();
-    void ApplyEnemyStates(const std::vector<EnemyState>& v);
+    void QueueEnemySnapshot(bool partner = false, Session::DamageOrigin origin = {});
+    std::vector<EnemyState> TakeEnemyOut(uint32_t& epoch);   // empty if the scene or the peers changed since the scan
+    void ApplyEnemyStates(const std::vector<EnemyState>& v, uint32_t epoch, Session::DamageOrigin origin);
     void ApplyEnemyDamage(const EnemyDamage& d);
-    std::vector<EnemyDamage> TakeDamageOut();
+    // Host: where the partner's PC has the enemies it owns (core/enemyplace.h).
+    void ApplyPartnerPlaces(const std::vector<EnemyState>& v, uint32_t epoch);
+    std::vector<EnemyState> TakePlacesOut(uint32_t& epoch);   // partner: the same, to send
+    bool enemyPlaces_ = true;                  // [sync] EnemyPositions
+    // Attacks on enemies, from the attack hooks on whatever thread the game sends them.
+    uint64_t OnEnemyAttack(uint64_t info, uint64_t target, const char* name, bool clone, bool posted, uint32_t kind, AttackPassFn pass);
+    void OnCloneBurn(uint64_t player, uint64_t event, uint64_t info, CloneBurnPassFn pass);
+    void FlushEnemyReports(Session& session) { damageOut_.Flush(session, enemyScene_.Now().scene); }
+    // Which run of the enemies we are in (core/enemyscene.h). Session thread only.
+    void NewEnemyScene(const char* why, bool settle);
+    void NewEnemyPeers() { enemyScene_.NewEpoch(); }
+    void ForgetHostEnemyEpoch() { hostEnemyEpoch_.Reset(); }
     void QueueNamePickups(std::vector<uintptr_t> procs);
     // Attack records from the attack hooks (core/combat.h): named on the game fiber and logged, alike ones merged.
     void QueueLogAttacks(std::vector<AttackRecord> recs, uint32_t droppedFromRing);
@@ -204,16 +250,27 @@ public:
     std::vector<std::pair<uint64_t, std::string>> pickupOut_;
     std::mutex enemyMu_;
     std::vector<EnemyState> enemyOut_;
-    std::vector<EnemyDamage> damageOut_;
-    std::map<uint64_t, bool> enemyAlive_;      // host: ids seen alive (dead ones keep being sent)
-    std::map<uint64_t, float> enemyHostHp_;    // partner: last health the host sent
-    std::set<uint64_t> enemyKilledHere_;       // partner: already npc-kill'ed
-    std::map<uint64_t, unsigned long long> enemyHitAt_;   // partner: when a local hit was reported
-    AlertLatch alertLatch_;                              // either side: one action per real alert
+    std::vector<EnemyState> placesOut_; uint32_t placesEpoch_ = 0;   // with enemyMu_
+    std::map<uintptr_t, uint64_t> enemyProcs_; // with fireGuardMu_: the game shortens long process names, the spawner's is whole
+    std::map<uint64_t, float> ownDealt_;       // with fireGuardMu_: health our own hits took, until the next list
+    uintptr_t enemyProcess(uint64_t sid);
+    void startDeath(uint64_t sid, std::optional<Vec3> at = {});   // at: where it died on the other PC
+    void stepDeaths();
+    EnemyDeaths deaths_;                      // script context only, and so are the bodies looked at
+    struct Body { uintptr_t proc = 0; uint32_t id = 0; unsigned long long at = 0; const char* whose = ""; Vec3 pos; };
+    std::map<uint64_t, Body> deathProcs_;
+    std::set<uint64_t> dying_;                // guarded by fireGuardMu_: dead on the other PC, a copied blow may finish it here
+      // script context
+    void bringEnemy(uint64_t sid, const EnemyState& e, const Vec3& me);
+    void guardHp(uint64_t sid, float hp);      // keep this health while a copied hit may still land
+    float takeOwnDealt(uint64_t sid);
+    std::atomic<unsigned> hitLogs_{0};
+    EnemyReportOutbox damageOut_;
+    EnemyTicket enemyOutTicket_;               // with enemyMu_
+    EnemySceneClock enemyScene_;
+    HostEnemyEpoch hostEnemyEpoch_;            // partner, session thread
+    EnemyTables enemies_;                      // game fiber
     std::atomic<bool> enemySnapBusy_{false};
-    std::set<uint64_t> enemyHostKnown_;       // partner: every id the host ever sent
-    std::set<uint64_t> enemySpawnReported_;   // partner: already reported as partner-only
-    std::map<uint64_t, unsigned long long> enemySpawnTried_;   // either side: last spawn attempt
     std::string PickBodySpawner();   // script context
     void QueueAutoBody(const std::string& look);   // keep a live remote body wearing `look`
     void RunPickBody();   // pickbody: dry run of PickBodySpawner
@@ -233,15 +290,28 @@ public:
     // Packages from looks.ini (tools/looks.py); empty = the built-in Dina table.
     void StartLookSwap(const std::string& look, const std::vector<std::string>& packages = {});
     void PollLookSwap();
-    std::string lookSwap_;
-    unsigned long long lookSwapStart_ = 0, lookSwapLast_ = 0, lookShowAt_ = 0, lookTeleAt_ = 0;
-    std::vector<std::string> lookPackages_;
-    int lookStable_ = 0;
-    bool LookPackagesLoaded();
+    std::atomic<bool> deferSetup_{false};
+    struct LookJob {
+        std::atomic<bool> active{true}, queued{false}, resetQueued{false};
+        LookGuard guard;
+        std::string look;
+        std::vector<std::string> packages;
+    };
+    std::shared_ptr<LookJob> lookJob_; // owned by worker, retained by queued callbacks
+    void CancelLookSwap();
+    std::atomic<uint64_t> peerPositionAt_{0};
     void QueueLookState();
+    void QueueSpawnInfoReport();
+    void QueueCharacterInfo(unsigned index);
     // Second player research (2026-10-17): SpawnPlayer (rva 0xDC1440) with a player index > 0,
     // the way spawn-player does it for index 0 but without killing the current player.
-    void QueueSpawnPlayer(unsigned index, const std::string& art);
+    CloneSlot ReadCloneSlot(unsigned index = 1);
+    // Her last second, from the mod's thread: the game removed her and nothing said why (2026-12-22 19:23).
+    void SampleClone(unsigned long long now, const CloneSlot& slot, bool present);
+    struct CloneSample { unsigned long long at = 0; uintptr_t process = 0; uint32_t pid = 0; Vec3 pos{}, own{}; uint64_t state = 0, base = 0; };
+    CloneSample cloneSamples_[32]; unsigned cloneSampleN_ = 0; bool cloneSampled_ = false;
+    void QueueSpawnPlayer(unsigned index, const std::string& art, bool testDinaInit = false,
+                          std::optional<CloneSlot> expected = std::nullopt);
     void QueuePlayerTable();
     // Engine joypad slots: component 1 + 0x520, 0x2570 bytes each (sub_141D95E60). Slot 2 =
     // player 0's pad, slot 3 = player 1's. padmirror copies 2 into 3 each tick (input test).
@@ -250,15 +320,40 @@ public:
     bool padMirror_ = false;
     // clonedrive on|off: the other player's stick drives player 1 (slot 3).
     // Weapon actions (core/weaponsync.h): the partner's weapon, own-throw count and state, from their PlayerState.
-    void SetCloneWeapon(uint64_t weapon, uint32_t throws, uint64_t state);
+    void SetCloneWeapon(uint64_t weapon, uint32_t throws, uint64_t state, bool aimingThrowable);
     bool cloneWeaponActions_ = true;            // [clone] WeaponActions: aim, fire, throws, melee and weapon copied
-    void SetCloneMove(float x, float z, uint64_t held = 0, const Vec3* pos = nullptr, float yaw = 0, bool moving = false, int stance = -1, float aimYaw = 0, float aimPitch = 0, uint8_t flags = 0, uint64_t state = 0);
+    void SetCloneMove(float x, float z, uint64_t held = 0, const Vec3* pos = nullptr, float yaw = 0, bool moving = false, int stance = -1, float aimYaw = 0, float aimPitch = 0, uint8_t flags = 0, uint64_t state = 0, uint32_t clock = 0);
     std::atomic<bool> cloneAimingFlag_{false}, cloneFiringFlag_{false};
     // Stance sync ([clone] StanceSync): crouch is a toggle, so passing the B button through let the
     // clone's stance drift from the other PC's (crawling on one PC, crouching on the other, 12:06).
     // Instead B is pressed for her until her stance matches the other player's (0 stand, 1 crouch, 2 prone).
     bool cloneStanceSync_ = true;
     bool cloneCatchUpSprint_ = false;
+    // [clone] Smooth (core/glide.h): her place follows the partner's every frame; a teleport only when that cannot work.
+    bool cloneSmooth_ = true;
+    PartnerTrack track_;                       // guarded by cloneMu_
+    SnapRule snapRule_;
+    std::optional<FramePlace> FrameOf(uintptr_t p) const;
+    std::optional<Vec3> PlaceOf(uintptr_t p) const;
+    static void AfterUpdate(uintptr_t player, int index);
+    void OnAfterUpdate(uintptr_t player, int index);
+    static void BeforeUpdate(uintptr_t player, int index);
+    void GlideWrite(uintptr_t player, const FramePlace& frame, uint64_t now);
+    PlaceProbe probe_;                         // which way of writing her place holds (drive tick only)
+    std::atomic<uint8_t> glideWay_{PlaceProbe::None};
+    std::atomic<uintptr_t> placeWatchAt_{0}; bool placeWatched_ = false;
+    // Sprinting after a sprinting partner (core/sprintfollow.h) and opening the doors they open (core/doorsync.h).
+    bool cloneSprint_ = true, cloneDoors_ = true;
+    SprintFollow sprint_; SprintFollow::Way sprintWaySaid_ = SprintFollow::kWays; bool sprintProvenSaid_ = false, sprintRestSaid_ = false;
+    float partnerSpeed_ = 0; std::atomic<bool> sprintQueued_{false};
+    void QueueCloneSprint();
+    DoorFollow door_;                          // guarded by cloneMu_
+    uint64_t ownDoorPrev_ = 0;
+    std::mutex ownPlaceMu_; Vec3 ownPlace_; float ownPlaceYaw_ = 0; uint64_t ownPlaceAt_ = 0;
+    GlideStep glide_; uint64_t glideAt_ = 0; float glideDt_ = 0; Vec3 glideFrom_, glideStep_;   // her update only
+    std::atomic<unsigned long long> glideUntil_{0};
+    std::atomic<float> glidePushed_{0}, glideKept_{0}, glideAsked_{0}; std::atomic<uint32_t> glideFrames_{0};
+    float glideSum_ = 0, glideWorst_ = 0; unsigned glideCount_ = 0; unsigned long long glideLogAt_ = 0;
     bool cloneStandTurn_ = true;          // [clone] StandTurn: standing, turn her to where the other player looks
     bool cloneLookAnswer_ = false;        // [clone] LookAnswer: answer her aim queries with their camera look always
     unsigned long long lastFaceYawLog_ = 0, lastStandTurn_ = 0, lastStandTurnLog_ = 0;
@@ -272,6 +367,8 @@ public:
     WeaponPress weaponPress_;                   // throw (RT) and melee (X) presses for the clone
     WeaponEquip weaponEquip_;                   // her weapon follows the partner's (script-context task only)
     std::atomic<uint64_t> partnerWeapon_{0};
+    uint64_t throwableHold_ = 0;                // the throwable the partner last aimed ...
+    unsigned long long throwHoldUntil_ = 0;     // ... the clone keeps it in hand until then: the throw count reaches us after their weapon reverted
     std::atomic<bool> equipBusy_{false};
     unsigned long long equipAt_ = 0;
     void QueueCloneEquip();
@@ -281,6 +378,15 @@ public:
     unsigned long long jumpGraceUntil_ = 0, airborneSince_ = 0;   // no drift snap while she jumps/falls (position is jump-frame)
     bool cloneCameraAnswer_ = false;       // [clone] CameraAnswer: answer player 1's camera locator (off until seen live)
     unsigned long long lastCamAnswerLog_ = 0;
+    // While the partner aims, player 1's empty camera answers with one along their aim, so her pose has a slope to follow.
+    // [clone] AimCamera, `aimcamera on|off`. Seen live in test 19 (one PC).
+    bool cloneAimCamera_ = true;
+    bool aimDiag_ = false;                 // `prueba`: log both poses and who asks for the aim
+    int cameraLooks_ = 0;                  // CameraLooks of our own camera, 0 = not learned yet
+    bool aimCameraOn_ = false, aimPoseQueued_ = false;
+    unsigned long long aimPoseAt_ = 0, aimAskAt_ = 0;
+    bool TickAimCamera(uintptr_t her, bool aiming, float yaw, float pitch);
+    void MeasureAimPose(float yaw, float pitch);
     bool cloneKickJumpProbes_ = true;      // [clone] KickJumpProbes: run her jump probes each tick (only with Traversal on)
     bool kickProbeFailLogged_ = false;          // [clone] Traversal: copy jumps/climbs as button presses (off: 10-20 07:20 crash)
     YawLead yawLead_;                      // partner camera yaw, led by its turn rate (guarded by cloneMu_)
@@ -325,7 +431,10 @@ public:
     std::atomic<uint64_t> cloneHeld_{0};
     Vec3 plotEndPos_; float plotEndYaw_ = 0; std::atomic<bool> plotEndReady_{false};   // host: send the partner here
     void TickCloneDrive();
-    bool cloneDrive_ = false;
+    void TickDinaMotion();
+    std::atomic<bool> dinaMotion_{false};
+    std::atomic<bool> cloneDrive_{false}, mirrorActive_{false}, resetReplay_{false};
+    void ResetCloneSource();
     bool logPadBits_ = false;          // padbits on|off: log this PC's held-button mask when it changes
     uint64_t lastPadHeld_ = 0;
     uint64_t cloneButtonMask_ = 0;     // [clone] Buttons: which held bits reach the clone (0 = none yet)
@@ -345,7 +454,7 @@ public:
     std::atomic<bool> padMirrorQueued_{false};
     void IssueStop(const std::string& name);
     void ActiveCount();
-    uintptr_t PlayerProcess(unsigned index);   // entry i of the player table, game fiber only
+    uintptr_t PlayerProcess(unsigned index, CloneSlot* validated = nullptr);   // entry i of the player table, game fiber only
     bool PlayerSlotHeld(unsigned index);   // entry still holds a removed process: no spawn until a level load
     void QueuePlayerBeside(unsigned index, float metres);
     void QueuePlayerShow(unsigned index, bool visible = true);
@@ -363,8 +472,50 @@ public:
     std::atomic<uint64_t> ownGesture_{0};       // this PC's player 0, gesture layer 1 (sent in PlayerState)
     std::atomic<uint64_t> partnerGesture_{0};   // the partner's, from their state
     GestureSync gestureSync_;                   // which partner gesture to start on the clone
-    void SetCloneGesture(uint64_t g) { partnerGesture_ = g; }
+    void SetCloneGesture(uint64_t g, bool healing = false) { partnerGesture_ = g; partnerHealing_ = healing; }
+    void OnBagPeerState(uint64_t state, uint8_t stance) {
+        if (bagWanted_) bagReceiver_.Push(state, stance, GetTickCount64Ms());
+    }
+    // Backpack on the clone (core/bagmotion.h). [clone] BagVisual, `bagvisual on|off`. Seen live in test 18
+    // (one PC).
+    void TickBag();
+    // `prueba`: for 3 minutes, what our own bag and blows do next to hers (read only).
+    void StartFieldCheck() { fieldUntil_ = GetTickCount64Ms() + 180000; fieldActive_ = true; }
+    void FieldCheckBag(unsigned long long now, uintptr_t p0);
+    // A second player's item and weapon buttons assert in the game unless her command groups are skipped (crash on
+    // the first blow, 2026-12-22): without that guard she only gets the movement buttons and no weapon work.
+    bool CloneGuarded();
+    uint64_t bagSeen_[2] = {};
+    unsigned long long bagTraceUntil_ = 0;
+    void FieldCheckMelee(unsigned long long now, uintptr_t p0, const CombatReading& own);
+    std::atomic<unsigned long long> fieldUntil_{0};
+    std::atomic<bool> fieldActive_{false};
+    unsigned long long meleeTraceUntil_ = 0;
+    void SetBagVisual(bool on);
+    bool BagBusy() const { return bagWanted_.load() || bagActive_.load() || fieldActive_.load(); }
+    std::atomic<bool> bagWanted_{false}, bagActive_{false}, bagHolds_{false};
+    std::atomic<bool> spawnPending_{false};   // QueueSpawnPlayer asked, not answered yet
+    std::atomic<bool> bagQueued_{false};
+    void EnableBagReceiver(bool on) { bagReceiver_.Enable(on); }
+    void ResetBagReceiver() { bagReceiver_.Reset(); }
     uint64_t lastGesture_[2][3] = {};
+    HealWatch heal_;                           // game fiber
+    std::atomic<bool> ownHealing_{false}, partnerHealing_{false};
+    bool healReadOff_ = false; int healRows_ = 0; float healProgress_ = -1;
+    uint64_t healGesture_ = 0, healSeen_[4] = {}; char healLayers_[1024] = {};
+    uint64_t WatchHealing(uintptr_t p0, uint64_t state);   // the gesture our player heals with, 0 = not healing
+    BagGraphProbe bagGraph_;
+    BagReceiver bagReceiver_;
+    // Script context only. The playback holds a reference to the engine: declared after it.
+    std::unique_ptr<BagMotionEngine> bagEngine_;
+    std::unique_ptr<BagMotion> bagPlayback_;
+    ClonePresence bagPresence_;
+    std::atomic<bool> bagPhaseOnceRequested_{false};
+    BagPhaseShot bagPhaseOnce_; // game-fiber only
+    uintptr_t bagPhaseActor_ = 0;
+    uintptr_t bagProcess_ = 0;
+    uint64_t bagTraceAfter_ = 0, bagTraceState_ = 0, bagTraceBase_ = 0;
+    char bagTraceLayers_[640] = {};
     std::atomic<bool> gesturePollQueued_{false};
     void QueueWeaponInfo(unsigned index);
     // Combat animations on the clone (core/combatsync.h, 2026-10-21). TickCombat runs every 33 ms in the script
@@ -372,8 +523,12 @@ public:
     // (weapon draws and holsters, clip, reloads with the game's natives; aim, shots, throws and melee as her pad's
     // LT / RT / X, which TickCloneDrive adds to her buttons).
     void TickCombat();
-    void SetCloneCombat(const CombatWire& w) { std::lock_guard lk(combatMu_); partnerCombat_ = w; partnerCombatAt_ = GetTickCount64Ms(); }
-    CombatWire OwnCombat() { std::lock_guard lk(combatMu_); return ownCombat_; }
+    void SetCloneCombat(const CombatWire& w, ThrowView view, const std::optional<Vec3>& from = {}) { std::lock_guard lk(combatMu_); if (from) { partnerFrom_ = *from; partnerFromAt_ = GetTickCount64Ms(); } partnerView_ = view; partnerCombat_ = w; partnerCombatAt_ = GetTickCount64Ms(); }
+    ThrowView partnerView_;
+    std::optional<ThrowView> ownRelease_, heldRelease_;
+    std::optional<Vec3> ownThrowFrom_; Vec3 partnerFrom_; unsigned long long partnerFromAt_ = 0;   // where the aim ray starts
+    int throwFromLogged_ = 0;
+    unsigned long long releaseAt_ = 0;
     bool cloneCombat_ = true;               // [clone] Combat: replay the partner's combat on the clone
     bool combatLog_ = false;                // combatlog on|off: every change of both readings, not just events
     // [clone] CombatFire = auto | pad | engine, CombatAim = auto | write | pad (0 auto, 1, 2 as listed). Her pad's
@@ -384,14 +539,44 @@ public:
     CombatWire ownCombat_, partnerCombat_;  // guarded by combatMu_
     unsigned long long partnerCombatAt_ = 0;
     CombatSender combatSender_;
+    ThrowCue throwCue_;
+    ThrowDiag throwDiag_;  // Script-context diagnostics only; never drives replay.
+    std::atomic<bool> quickThrowEnabled_{false}, quickThrowSolo_{false};
+    QuickThrowTrial quickThrow_;
+    uint64_t quickReplayItem_ = 0, quickEchoItem_ = 0;
+    unsigned long long quickPressAt_ = 0;
+    void ResetQuickThrow() {
+        quickThrow_.Reset();
+        combatReplay_.CancelSoloThrow();
+        quickReplayItem_ = quickEchoItem_ = quickPressAt_ = 0;
+    }
     CombatReplay combatReplay_;
     std::atomic<bool> combatQueued_{false}, cloneCombatAim_{false};
     std::atomic<unsigned long long> cloneTriggerUntil_{0}, cloneMeleeUntil_{0};
     CombatReading lastOwnCombat_, lastCloneCombat_;
+    // Whom a blow, a grab or a kill from behind is for (core/meleepair.h). Script context, but for the atomics and what
+    // combatMu_ guards.
+    void ReadOwnMelee(uintptr_t p0, CombatReading& own);
+    uint64_t EnemyOf(uint64_t value);       // a process or an id that names a known enemy: its id
+    int StartPair(uint64_t foe, uint64_t action);
+    MeleePair::Do CloneBlow(unsigned long long now, uintptr_t p0, uintptr_t p1, uint64_t action, uint8_t seq);
+    bool PlaceEnemy(uint64_t sid, const Vec3& at, float yaw);
+    bool MeleeBusy(uint64_t sid) const { return sid && (pair_.Busy(sid) || sid == ownFoe_); }
+    void TickHeal(unsigned long long now, uintptr_t p1, const CombatReading& her);
+    void WatchBody(uint64_t sid, uintptr_t proc, const char* whose);
+    MeleePair pair_; HoldRelease holdRelease_; HealReplay healReplay_;
+    uint64_t ownFoe_ = 0; int foeRows_ = 0; uint64_t foeSeen_[4] = {};
+    int pairFaults_ = 0; std::atomic<unsigned long long> quietBUntil_{0}; MeleePair::Do pairSaid_ = MeleePair::Do::Wait; uint8_t pairSaidSeq_ = 0;
+    std::optional<MeleeFoe> ownMeleeFoe_, partnerFoe_;   // guarded by combatMu_
+    std::atomic<uint64_t> partnerState_{0};
+    std::atomic<bool> clonePaired_{false}, cloneHolding_{false}, cloneHealX_{false};
+    std::atomic<unsigned long long> cloneHealUntil_{0};
+    void SetCloneFoe(const std::optional<MeleeFoe>& f, uint64_t state) { partnerState_ = state; std::lock_guard lk(combatMu_); partnerFoe_ = f; }
     unsigned long long lastAmmoTopUp_ = 0, combatShotAskedAt_ = 0, combatReloadAskedAt_ = 0, combatDrawAskedAt_ = 0, combatThrowAskedAt_ = 0;
     uint64_t combatDrawAsked_ = 0;
     uint32_t cloneThrowsSeen_ = 0; unsigned long long combatThrowPressAt_ = 0;
-    unsigned long long lastTriggerUntil_ = 0;
+    unsigned long long lastTriggerUntil_ = 0, lastMeleeUntil_ = 0, combatMeleeAskedAt_ = 0;
+    int combatMeleeTook_ = -9; uint64_t combatMeleeName_ = 0;
     bool throwHooks_ = false;               // the throw hooks are in: own throws come from them (PlayerThrows)
     static unsigned long long GetTickCount64Ms();
     // combattest aim|fire|melee|draw|holster|reload|clip|grenade [n|id] [ms]: drive the clone's combat without the partner.
@@ -403,6 +588,10 @@ public:
     std::string combatTestKind_; uint64_t combatTestWeapon_ = 0; int combatTestLeft_ = 0;
     unsigned long long combatTestUntil_ = 0, combatTestNextAt_ = 0;
     void QueueCloneBody(unsigned index);
+    bool CloneUsesEllieSkeleton();
+    bool CloneIsDina();
+    bool CloneIsEllie();
+    void QueueEllieRecovery();
     void QueuePlayerProps(unsigned index);
     int ShowPlayerProps(uintptr_t player, bool visible);
     std::vector<uint8_t> MeshEntries(unsigned index);
@@ -418,9 +607,19 @@ public:
     void QueuePlayerLook(unsigned index, const std::string& look);
     // Clone look: want the look's actor packages (QueueLoadActor) and report when all are loaded.
     void WantCloneLook(const std::vector<std::string>& packages);
+    void HoldClonePackages();
+    void HoldPackages(bool own, const std::vector<std::string>& packages);
+    void TickHeldPackages(unsigned long long now);
+    OwnLookHold ownHold_; bool ownHeld_ = false; std::vector<std::string> ownPkgs_;   // our own player's look (partner's PC); mod's thread
+    OwnSpotGuard ownSpot_;
+    std::optional<PlayerState> lastSelf_;
+    unsigned long long lastZeroLog_ = 0;
+    void WatchCloneSpawn();
+    unsigned long long lastWishCheck_ = 0, lastRewish_ = 0;
     void QueueCloneLookCheck();
     std::vector<std::string> clonePkgs_;
-    std::atomic<bool> clonePkgsLoaded_{false}, clonePkgsQueued_{false};
+    ClonePackages clonePackages_;
+    std::atomic<bool> clonePkgsQueued_{false};
     // Names of the buddy's demeanors (Npc+7776 count, +7784 defs; def+0 char* name).
     void QueueDemeanorNames();
     // Player stance, sampled on a game fiber (player-is-crouched?/prone?/aiming? natives).
@@ -443,6 +642,11 @@ public:
     std::atomic<uint64_t> sectionFindA_{0}, sectionFindB_{0};
     std::atomic<unsigned long long> taskChangeAt_{0};    // tick of the last 'task:' change (story section)
     std::atomic<unsigned long long> levelChangeAt_{0};   // tick of the last level package add/remove
+    std::atomic<unsigned long long> ourLevelsAt_{0};     // tick of the last change made only of files we asked for (outfits)
+    std::vector<std::string> ourLevels_;                 // those files' names; mod's thread
+    bool LookSwapActive() const { return lookJob_ && lookJob_->active; }
+    bool ClonePackagesHeld() const;
+    unsigned long long lastDrive_ = 0; bool arriving_ = false;   // drive tick: she starts (or starts again) to follow
     std::atomic<bool> cloneApart_{false};   // the partner is in another section: don't drive or snap her there
     std::mutex sectionMu_;
     std::string sectionIdsTask_;

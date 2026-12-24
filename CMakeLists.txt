@@ -80,3 +80,34 @@ add_executable(coop_relay tools/relay_main.cpp)
 target_link_libraries(coop_relay PRIVATE coop_core)
 add_executable(coop_lan_sim tools/lan_sim.cpp)
 target_link_libraries(coop_lan_sim PRIVATE coop_core)
+
+# Standalone checks: each file is one program, exit code 0 = pass. assert() must stay on in Release.
+foreach(t seh_test bagmotion_test meleeswing_test throwimpact_test bag_phase_historia_fixture bag_phase_sample_test bag_unknown_edge baglan_test combat_relink_cadence_test
+          combat_weapon_gate_test enemy_report_outbox_test enemyscene_test flightwire_test integrated_test
+          quickthrow_test throwcompare_test throwcontact_test throwdiag_test throwemit_test throwid_test
+          throwpanel_test throwpayload_test throwphysics_test throwref_test throwroutines_test throwsite_test
+          throwstep_test throwtrack_test wishhold_test enemyplace_test glide_test shotray_test follow_test start_test meleepair_test)
+    add_executable(coop_${t} tests/${t}.cpp)
+    target_link_libraries(coop_${t} PRIVATE coop_core)
+    target_compile_options(coop_${t} PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME ${t} COMMAND coop_${t})
+endforeach()
+
+# Debug-register watch: a write and a call of one function with one argument, with their call stacks.
+add_executable(coop_hwwatch_test tests/hwwatch_test.cpp src/mod/hw_watch.cpp)
+target_include_directories(coop_hwwatch_test PRIVATE src)
+target_compile_definitions(coop_hwwatch_test PRIVATE NOMINMAX)
+add_test(NAME hwwatch_test COMMAND coop_hwwatch_test)
+add_executable(coop_fiberlocal_test tests/fiberlocal_test.cpp)
+target_include_directories(coop_fiberlocal_test PRIVATE src)
+target_compile_definitions(coop_fiberlocal_test PRIVATE NOMINMAX)
+add_test(NAME fiberlocal_test COMMAND coop_fiberlocal_test)
+add_executable(coop_throwowner_test tests/throwowner_test.cpp src/core/protocol.cpp)
+target_include_directories(coop_throwowner_test PRIVATE src)
+target_compile_definitions(coop_throwowner_test PRIVATE NOMINMAX)
+add_test(NAME throwowner_test COMMAND coop_throwowner_test)
+
+# Catch missing runtime dependencies and accidental changes to the loader ABI.
+add_executable(coop_module_load tests/module_load.cpp)
+add_dependencies(coop_module_load coop_mod)
+add_test(NAME module_load COMMAND coop_module_load "$<TARGET_FILE:coop_mod>")

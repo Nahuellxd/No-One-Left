@@ -1,7 +1,7 @@
 // Game-free LAN check. Run one copy as host and one as client, on one PC or two:
 //   coop_lan_sim host
 //   coop_lan_sim client            (finds the host by LAN broadcast)
-//   coop_lan_sim client 192.168.1.20
+//   coop_lan_sim client 192.0.2.1
 //   coop_lan_sim walk <x> <y> <z> [addr]   client walking a 3 m circle around a
 //                                          point, to drive the in-game puppet
 // The client walks away from the host; once far enough it auto-holds teleport
@@ -28,7 +28,8 @@ int main(int argc, char** argv) {
     if (asHost) mode = mode.substr(4);
     bool line = mode == "line";
     bool walk = mode == "walk" || line;
-    bool follow = mode == "follow";
+    bool observe = mode == "observe";
+    bool follow = mode == "follow" || observe;
     if (follow) mode = "client";
     Vec3 origin;
     float heading = 0.f, lineLen = 8.f, lineSpeed = 1.5f;
@@ -103,7 +104,9 @@ int main(int argc, char** argv) {
         me.pos = t.pos;
         std::printf("[client] teleported to (%.1f, %.1f)\n", t.pos.x, t.pos.z);
     };
-    cb.onEnemyStates = [&](const std::vector<EnemyState>& v) {
+    uint32_t enemyEpoch = 0;   // sent back with every report, as the mod does
+    cb.onEnemyStates = [&](const std::vector<EnemyState>& v, uint32_t epoch) {
+        enemyEpoch = epoch;
         ++enemyMsgs; enemyCount = v.size(); enemyDead = 0;
         for (auto& e : v) {
             if (e.flags & kEnemyDead) ++enemyDead;
@@ -142,11 +145,30 @@ int main(int argc, char** argv) {
 
     ULONGLONG start = GetTickCount64(), last = start;
     int teleports = 0;
+    bool anchored = false, previousValid = false;
+    Vec3 anchor{}, previous{};
+    float observeHeading = 0.f;
+    ULONGLONG anchorAt = 0, reportAt = 0;
+    if (observe) std::printf("observe: stay still; motion starts 8 seconds after first host state; repeats every 12 seconds\n");
     while (GetTickCount64() - start < (follow ? 3600000u : line ? 45000u : 30000u)) {
         ULONGLONG now = GetTickCount64();
         float dt = (now - last) / 1000.f; last = now;
         s.Poll();
-        if (follow) {
+        if (observe) {
+            if (haveOther && !anchored && std::isfinite(other.pos.x) && std::isfinite(other.pos.y) && std::isfinite(other.pos.z) && std::isfinite(other.yaw) && std::fabs(other.pos.x) + std::fabs(other.pos.y) + std::fabs(other.pos.z) > 1.f) {
+                observeHeading = other.yaw + 1.5707963f;
+                anchor = {other.pos.x + std::sin(other.yaw)*3.f, other.pos.y, other.pos.z + std::cos(other.yaw)*3.f};
+                anchorAt = now; anchored = true;
+                std::printf("observe: anchor %.2f %.2f %.2f\n", anchor.x, anchor.y, anchor.z);
+            }
+            if (anchored) {
+                float t = (now-anchorAt)/1000.f - 8.f;
+                float u = t < 0.f ? 0.f : std::fmod(t, 12.f);
+                float d = u < 2.f ? 0.f : u < 5.f ? (u-2.f)*1.f : u < 7.f ? 3.f : u < 10.f ? 10.f-u : 0.f;
+                me.pos = {anchor.x + std::sin(observeHeading)*d, anchor.y, anchor.z + std::cos(observeHeading)*d};
+                me.yaw = observeHeading + (u >= 7.f && u < 10.f ? 3.14159265f : 0.f);
+            }
+        } else if (follow) {
             if (haveOther) { me.pos = {other.pos.x - std::sin(other.yaw) * 2.f, other.pos.y, other.pos.z - std::cos(other.yaw) * 2.f}; me.yaw = other.yaw; }
         } else if (line) {
             float leg = lineLen / lineSpeed, cycle = 2.f * (leg + 2.f);
@@ -166,14 +188,33 @@ int main(int argc, char** argv) {
         }
         float tsec = (now - start) / 1000.f;
         me.flags = (tsec >= aimFrom && tsec < aimTo) ? 1 : 0;
+        // Publish coherent motion fields; never infer velocity from the initial placement.
+        me.vel = {}; me.moveX = me.moveZ = 0.f;
+        bool valid = (!follow || (observe ? anchored : haveOther)) && std::isfinite(me.pos.x) && std::isfinite(me.pos.y) && std::isfinite(me.pos.z);
+        if (valid && previousValid && dt > 0.f && dt < 0.25f) {
+            float dx = me.pos.x-previous.x, dz = me.pos.z-previous.z;
+            float speed = std::sqrt(dx*dx+dz*dz)/dt;
+            if (speed > 0.05f && speed <= 12.f) {
+                me.vel = {dx/dt, (me.pos.y-previous.y)/dt, dz/dt};
+                float scale = (std::min)(1.f, speed/2.f)/speed;
+                me.moveX = me.vel.x*scale; me.moveZ = me.vel.z*scale;
+                if (speed > kMovingSpeed) me.flags |= kMoving;
+            }
+        }
+        previous = me.pos; previousValid = valid;
+        if (observe && anchored && now-reportAt >= 1000) {
+            reportAt = now;
+            if (now-anchorAt < 8000) std::printf("observe: motion in %.1f s\n", (8000-(now-anchorAt))/1000.f);
+            std::printf("observe t=%.1f pos %.2f %.2f %.2f stick %.2f %.2f moving %d\n", (now-anchorAt)/1000.f, me.pos.x, me.pos.y, me.pos.z, me.moveX, me.moveZ, !!(me.flags & kMoving));
+        }
         if (fireEvery > 0.f && tsec >= nextFire) {
             nextFire += fireEvery; ++me.shots; me.shotTarget = fireTarget;
             std::printf("t=%.1f shot %u\n", tsec, me.shots);
         }
         static bool charSent = false;
         if (follow && !charSent && s.connected()) { s.SendCharacterSelect(CharacterId::Dina); charSent = true; }
-        s.SendPlayerState(me);
-        for (auto& h : hits) if (!h.sent && tsec >= h.at && s.connected()) { s.SendEnemyDamage({h.sid, h.amount, static_cast<uint8_t>(h.alert ? kReportAlert : h.spawned ? kReportSpawned : 0)}); h.sent = true; std::printf("[client] t=%.1f reported a %.1f hit\n", tsec, h.amount); }
+        if (!observe || anchored) s.SendPlayerState(me);
+        for (auto& h : hits) if (!h.sent && tsec >= h.at && s.connected() && enemyEpoch) { s.SendEnemyDamage({h.sid, h.amount, static_cast<uint8_t>(h.alert ? kReportAlert : h.spawned ? kReportSpawned : 0), enemyEpoch}); h.sent = true; std::printf("[client] t=%.1f reported a %.1f hit\n", tsec, h.amount); }
         if (!restartSent && tsec >= restartAt && s.connected()) {
             restartSent = true;
             s.SendCheckpointRestart({1, restartReason ? RestartReason::PartnerDied : RestartReason::HostRestarted});
@@ -187,10 +228,10 @@ int main(int argc, char** argv) {
         }
         if (!enemyName.empty() && mode == "host" && now - enemySentAt > 200) {
             enemySentAt = now;
-            s.SendEnemyStates({{fnv(enemyName), tsec >= enemyDeadAt ? 0.f : enemyHp, static_cast<uint8_t>(tsec >= enemyDeadAt ? kEnemyDead : (tsec >= combatFrom && tsec < combatTo ? kEnemyCombat : 0))}});
+            s.SendEnemyStates({{fnv(enemyName), tsec >= enemyDeadAt ? 0.f : enemyHp, static_cast<uint8_t>(tsec >= enemyDeadAt ? kEnemyDead : (tsec >= combatFrom && tsec < combatTo ? kEnemyCombat : 0))}}, 1);
         }
 
-        if (!walk && mode != "host" && s.connected() && haveOther) {
+        if (!observe && !walk && mode != "host" && s.connected() && haveOther) {
             TeleportController::Inputs in;
             in.dt = dt; in.selfPos = me.pos; in.anchorPos = other.pos; in.anchorValid = true;
             in.holdPressed = tp.state() != PromptState::Hidden;   // "player" holds as soon as prompted

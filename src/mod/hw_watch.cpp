@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace coop {
 
@@ -32,6 +33,40 @@ PVOID g_veh = nullptr;
 uintptr_t g_base = 0, g_end = 0;
 HwWatchSlot g_slots[4];
 int g_slotCount = 0;
+struct StackHit { std::atomic<bool> ready{false}; HwWatchStack s{}; };
+StackHit g_stacks[64];
+std::atomic<uint32_t> g_stackN{0};
+std::atomic<uint64_t> g_stackKeys[256];
+void RecordStack(int slot, const CONTEXT* from) {
+    if (g_stackN.load(std::memory_order_relaxed) >= std::size(g_stacks)) return;
+    HwWatchStack s{slot, GetCurrentThreadId(), static_cast<uintptr_t>(from->Rip), {}, {}};
+    __try { if (g_slots[slot].take && !g_slots[slot].take(from, s.data)) return; } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    __try {
+        CONTEXT c = *from;
+        for (auto& out : s.callers) {
+            DWORD64 base = 0;
+            if (auto* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr)) {
+                void* h = nullptr; DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &h, &frame, nullptr);
+            } else { c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp); c.Rsp += 8; }
+            if (!c.Rip) break;
+            out = c.Rip;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    uint64_t key = 0xcbf29ce484222325ull;
+    for (uint64_t v : {uint64_t(slot) + 1, s.data[0], uint64_t(s.callers[0]), uint64_t(s.callers[1]), uint64_t(s.callers[2]), uint64_t(s.callers[3])}) key = (key ^ v) * 0x100000001b3ull;
+    key |= 1;
+    for (size_t i = 0;; ++i) {
+        if (i == std::size(g_stackKeys)) return;
+        uint64_t z = 0;
+        if (g_stackKeys[(key + i) % std::size(g_stackKeys)].compare_exchange_strong(z, key)) break;
+        if (z == key) return;
+    }
+    const uint32_t n = g_stackN.fetch_add(1);
+    if (n >= std::size(g_stacks)) return;
+    g_stacks[n].s = s;
+    g_stacks[n].ready = true;
+}
 
 bool InImage(uint64_t v) { return v >= g_base && v < g_end; }
 
@@ -65,6 +100,7 @@ void Count(Hit& e, int slot, const CONTEXT* c) {
 }
 
 void Record(int slot, const CONTEXT* c) {
+    if (g_slots[slot].stack) { RecordStack(slot, c); return; }
     uint64_t key = (c->Rip & 0x3FFFFFFFFFFFFFFFull) | (static_cast<uint64_t>(slot) << 62);
     uint32_t h = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 56) % kMaxHits;
     for (int i = 0; i < kMaxHits; ++i) {
@@ -107,6 +143,7 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* ep) {
     c->Dr0 = g_dr[0]; c->Dr1 = g_dr[1]; c->Dr2 = g_dr[2]; c->Dr3 = g_dr[3];
     c->Dr7 = g_dr7.load();
     c->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    c->EFlags |= 0x10000;   // RF: an execute watch stops before its instruction; let that one run now
     return EXCEPTION_CONTINUE_EXECUTION;   // data breakpoints trap after the access
 }
 
@@ -141,6 +178,16 @@ void Disarm() {
     g_dr7 = 0;
     SetAllThreads(zero, 0);
 }
+// The control bits of one watch; 0 if it cannot be set.
+DWORD64 SlotBits(const HwWatchSlot& s, int i, std::string& err) {
+    if (!s.addr) { err = "address missing: " + s.name; return 0; }
+    const DWORD64 on = 1ull << (i * 2);   // local enable
+    if (s.execute) return on;
+    uint64_t lenBits;
+    switch (s.len) { case 1: lenBits = 0; break; case 2: lenBits = 1; break; case 4: lenBits = 3; break; case 8: lenBits = 2; break; default: err = "bad length"; return 0; }
+    if (s.addr % s.len) { err = "address not aligned: " + s.name; return 0; }
+    return on | ((s.writeOnly ? 1ull : 3ull) | (lenBits << 2)) << (16 + i * 4);
+}
 } // namespace
 
 bool HwWatchArm(const std::vector<HwWatchSlot>& slots, std::string& err) {
@@ -154,15 +201,9 @@ bool HwWatchArm(const std::vector<HwWatchSlot>& slots, std::string& err) {
     }
     DWORD64 dr[4] = {}, dr7 = 0;
     for (size_t i = 0; i < slots.size(); ++i) {
-        const auto& s = slots[i];
-        uint64_t lenBits;
-        switch (s.len) { case 1: lenBits = 0; break; case 2: lenBits = 1; break; case 4: lenBits = 3; break; case 8: lenBits = 2; break; default: err = "bad length"; return false; }
-        if (!s.addr || s.addr % s.len) { err = "address missing or not aligned: " + s.name; return false; }
-        dr[i] = s.addr;
-        uint64_t rw = s.writeOnly ? 1 : 3;
-        dr7 |= 1ull << (i * 2);                                  // local enable
-        dr7 |= (rw | (lenBits << 2)) << (16 + i * 4);
-        g_slots[i] = s;
+        const DWORD64 bits = SlotBits(slots[i], int(i), err);
+        if (!bits) return false;
+        dr[i] = slots[i].addr; dr7 |= bits; g_slots[i] = slots[i];
     }
     g_slotCount = static_cast<int>(slots.size());
     for (auto& h : g_hits) {
@@ -170,6 +211,9 @@ bool HwWatchArm(const std::vector<HwWatchSlot>& slots, std::string& err) {
         for (int j = 0; j < 2; ++j) { h.rdi[j] = 0; h.rdiHits[j] = 0; h.rdiSet[j] = 0; }
     }
     g_dropped = 0;
+    for (auto& h : g_stacks) h.ready = false;
+    for (auto& k : g_stackKeys) k = 0;
+    g_stackN = 0;
     if (!g_veh) g_veh = AddVectoredExceptionHandler(1, &Veh);
     if (!g_veh) { err = "no exception handler"; return false; }
     for (int i = 0; i < 4; ++i) g_dr[i] = dr[i];
@@ -181,7 +225,27 @@ bool HwWatchArm(const std::vector<HwWatchSlot>& slots, std::string& err) {
     return true;
 }
 
+bool HwWatchAdd(const HwWatchSlot& slot, std::string& err) {
+    if (!g_armed || g_slotCount >= 4) { err = "nothing armed, or no place left"; return false; }
+    const int i = g_slotCount;
+    const DWORD64 bits = SlotBits(slot, i, err);
+    if (!bits) return false;
+    g_slots[i] = slot;
+    g_dr[i] = slot.addr;
+    g_dr7 = g_dr7.load() | bits;
+    ++g_slotCount;
+    const int n = SetAllThreads(g_dr, g_dr7.load());
+    err = std::to_string(n) + " threads";
+    return n > 0;
+}
+
 bool HwWatchArmed() { return g_armed.load(); }
+
+std::vector<HwWatchStack> HwWatchStacks() {
+    std::vector<HwWatchStack> out;
+    for (auto& e : g_stacks) if (e.ready.exchange(false)) out.push_back(e.s);
+    return out;
+}
 
 std::vector<std::string> HwWatchReport() {
     Disarm();
