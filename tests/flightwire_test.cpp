@@ -46,6 +46,9 @@ int main(int argc,char** argv) {
     unsigned ordinary=0;
     Session::Callbacks hc,cc;
     hc.onFlightSample=[&](uint8_t slot,const FlightWire& s){assert(slot==1);if(hr.Push(s,section))hostRx.push_back(s);};
+    std::vector<std::vector<uint8_t>> hostPose,clientPose;
+    hc.onPose=[&](uint8_t slot,const std::vector<uint8_t>& p){assert(slot==1);hostPose.push_back(p);};
+    cc.onPose=[&](uint8_t slot,const std::vector<uint8_t>& p){assert(slot==0);clientPose.push_back(p);};
     cc.onFlightSample=[&](uint8_t slot,const FlightWire& s){assert(slot==0);if(cr.Push(s,section))clientRx.push_back(s);};
     cc.onPlayerState=[&](uint8_t slot,const PlayerState& s){assert(slot==0 && s.tick==1);++ordinary;};
     host.setCallbacks(hc);client.setCallbacks(cc);
@@ -61,10 +64,12 @@ int main(int argc,char** argv) {
     PlayerState state;state.tick=1;host.SendPlayerState(state);
     // Pretend the earliest sample was lost: the later packet still carries emission.
     host.SendFlightSample(a);host.SendFlightSample(a);host.SendFlightSample(start);
+    const std::vector<uint8_t> pose(1168,0x5A), small{1,2,3}; host.SendPose(pose); client.SendPose(small); client.SendPose({});   // a pose at its longest, and one back
     client.SendFlightSample(start);client.SendFlightSample(a);
     bad=a;bad.launch=0;client.SendFlightSample(bad);
     pump(100);
     assert(ordinary==1 && clientRx.size()==1 && hostRx.size()==2);
+    assert(clientPose.size()==1 && clientPose[0]==pose && hostPose.size()==1 && hostPose[0]==small);
     assert(clientRx.front().start.x==1 && clientRx.front().p.x==2 && hostRx.back().sample==2);
     std::cout << "PASS loopback host/client both directions; late, duplicate, missed and rejected samples; regular PlayerState\n";
 }

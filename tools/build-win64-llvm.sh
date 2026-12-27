@@ -19,13 +19,14 @@ core() { $cxx $base -c "src/core/$1.cpp" -o "$out/core_$1.o"; }
 mod() { seh "src/mod/$1.cpp" "$out/mod_$1.o"; }
 prog() { local n; n=$(basename "$1" .cpp)
     if [ "$n" = seh_test ]; then seh "$1" "$out/$n.o"; $cxx -static "$out/$n.o" -o "$out/$n.exe"; rm "$out/$n.o"
+    elif [ "$n" = ownpose_test ] || [ "$n" = glasshook_test ]; then seh "$1" "$out/$n.o"; $cxx -static "$out/$n.o" "$out"/core_*.o -lws2_32 -o "$out/$n.exe"; rm "$out/$n.o"
     elif [ "$n" = hwwatch_test ]; then $cxx $base -static "$1" "$out/mod_hw_watch.o" -o "$out/$n.exe"
     else $cxx $base -static "$1" "$out"/core_*.o -lws2_32 -o "$out/$n.exe"; fi; }
 export -f seh core mod prog
 rm -f "$out"/core_*.o "$out"/mod_*.o
 run() { xargs -P"$(nproc)" -I{} bash -euo pipefail -c "$1 {}"; }
 { printf 'core %s\n' config protocol session roster teleport relay lossy_proxy
-  printf 'mod %s\n' dllmain game_bridge log sigscan overlay main_thread fiber_hook hw_watch input_inject; } | run ""
+  printf 'mod %s\n' dllmain game_bridge log sigscan overlay main_thread fiber_hook anim_copy glass hw_watch input_inject; } | run ""
 { printf 'prog %s\n' tests/*.cpp tools/lan_sim.cpp; } | run "" 
 $cxx -static -shared "$out"/mod_*.o "$out"/core_*.o -lws2_32 -lole32 -luser32 -lgdi32 -lsapi -lurlmon -lwininet -luuid -loleaut32 -o "$out/coop.dll"
 $cxx $base $uni -static -shared src/loader/loader.cpp -o "$out/coop_inject.dll"

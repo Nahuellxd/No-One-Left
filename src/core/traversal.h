@@ -25,7 +25,8 @@ struct TraversalState {
 
 namespace tstate {
 constexpr uint64_t Jump = 0x15A477E9F9A165ADull, Fall = 0x1999418517F28100ull, Edge = 0x6503256C2DE2745Cull,
-                   Ladder = 0x16948826BF750B89ull, Shimmy = 0x6A1BC0BFDD271822ull, Drop = 0x30D1FD450727A3CBull;
+                   Ladder = 0x16948826BF750B89ull, Shimmy = 0x6A1BC0BFDD271822ull, Drop = 0x30D1FD450727A3CBull,
+                   Rope = 0xA349D6B71975DD72ull /* RopeClimb */, ClimbUp = 0x276DDC1C82D092CAull /* LedgeClimbUp, over the top of one */;
 }
 
 // Follow: states the clone reaches by walking after the partner (her stick drive) or the drift snap.
@@ -44,6 +45,8 @@ inline constexpr TraversalState kTraversalStates[] = {
     {0xDD860669F287283Cull, Traversal::Squeeze, 0,     0,   "SqueezeThrough", {0, 0}, {0, 0, 0}},
     {tstate::Shimmy,        Traversal::Follow,  0,     0,   "WallShimmy",     {0, 0}, {0, 0, 0}},
     {0x9ACB4182871CE5A3ull, Traversal::Follow,  0,     0,   "FreeRope",       {0, 0}, {0, 0, 0}},
+    {tstate::Rope,          Traversal::Follow,  0,     0,   "RopeClimb",      {0, 0}, {0, 0, 0}},   // core/movefollow.h sees to it
+    {tstate::ClimbUp,       Traversal::Follow,  0,     0,   "LedgeClimbUp",   {0, 0}, {0, 0, 0}},
     {0x3B3CDD9BE9F96F46ull, Traversal::Follow,  0,     0,   "Zipline",        {0, 0}, {0, 0, 0}},
     {0xCF0D3D2518907C4Dull, Traversal::Follow,  0,     0,   "Swim",           {0, 0}, {0, 0, 0}},
 };
@@ -77,6 +80,7 @@ struct TraversalCopy {
         prev_ = state;
         return hit;
     }
+    void Drop() { press_.store(0, std::memory_order_release); }   // somebody else sees to it (core/movefollow.h)
     uint64_t Held(unsigned long long now, uint64_t cloneState = 0) const {   // any thread
         uint64_t w = press_.load(std::memory_order_acquire);
         const TraversalState* t = Active(w);

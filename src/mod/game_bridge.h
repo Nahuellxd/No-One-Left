@@ -3,6 +3,8 @@
 // so new reverse-engineering results drop in without a rebuild.
 // Each feature reports whether it is mapped; unmapped features are no-ops.
 #pragma once
+#include "mod/glass.h"
+#include "core/reach.h"
 #include "core/throwcue.h"
 #include "core/throwdiag.h"
 #include "core/quickthrow.h"
@@ -13,6 +15,11 @@
 #include "core/glide.h"
 #include "core/sprintfollow.h"
 #include "core/doorsync.h"
+#include "core/movefollow.h"
+#include "core/storyswap.h"
+#include "core/scenehelp.h"
+#include "core/viewstuck.h"
+#include <unordered_set>
 #include "core/enemydeath.h"
 #include "core/enemy_report_outbox.h"
 #include "core/clonedrive.h"
@@ -35,6 +42,7 @@
 #include "core/lookguard.h"
 #include "core/wishhold.h"
 #include "core/meleepair.h"
+#include "core/solopartner.h"
 #include "core/healreplay.h"
 #include <mutex>
 #include <optional>
@@ -54,6 +62,8 @@ struct BridgeFeatures {
     bool combat = false;        // know when enemies are engaged
 };
 
+unsigned LoadMode();       // how the last one was asked for: 4 a save from the pause menu, 10 to the main menu
+unsigned LoadRequests();   // loads the game has begun since we are here
 class GameBridge {
 public:
     bool Init(const Ini& offsets);
@@ -242,12 +252,31 @@ public:
     void NewEnemyScene(const char* why, bool settle);
     void NewEnemyPeers() { enemyScene_.NewEpoch(); }
     void ForgetHostEnemyEpoch() { hostEnemyEpoch_.Reset(); }
-    void QueueNamePickups(std::vector<uintptr_t> procs);
+
+    bool InstallGlass(); void QueueGlass(std::vector<GlassSeen> seen, std::vector<GlassBreak> tries);   // core/glass.h
+    std::vector<std::pair<GlassBreak, GlassDid>> TakeGlassTried(); std::vector<std::pair<GlassBreak, GlassDid>> glassTried_;    
+    // The hand that takes something (core/reach.h): ours for the other PC, theirs on the clone.
+    bool reachOn_ = true; std::atomic<int> useKey_{0}; std::vector<Reach> TakeReaches(); void QueueReach(const Reach& r);
+    void WatchReach(unsigned long long now, uintptr_t p0, uint64_t state); void TickReach(unsigned long long now);
+    // Drawers, cabinets, lockers.
+    std::vector<Opened> TakeOpened(); void QueueOpened(const Opened& o, bool again = false); void WatchOpen(unsigned long long now, uintptr_t p0, uint64_t state); void TickOpen(unsigned long long now);
+    std::atomic<unsigned long long> openHold_{0}; std::atomic<bool> openPlace_{false}; std::unordered_set<uint64_t> openedHere_; unsigned openLoads_ = 0;
+    OpenWatch openWatch_; std::vector<Opened> openOut_, openIn_; Opened opening_; Vec3 openSpot_; float openYaw_ = 0; bool openAgain_ = false, openBody_ = false; int openStep_ = 0; unsigned long long openAt_ = 0, grabAt_ = 0; uint64_t openSeen_[3] = {};
+    std::atomic<int> openAsk_{0};   // dina cajon: 1 asked; 2 done; 3 nothing near; 4 open already
+    struct Parts { uint64_t thing = 0, clip = 0; Place last[9]; bool has[9] = {}; float path = 0, length = 0; bool hers = false, any = false; unsigned long long from = 0, rowAt = 0; ClipRun run; } parts_;
+    ArmWatch arm_; ArmProbe armProbe_; std::atomic<uintptr_t> armWatchAt_[2]{}; std::atomic<int> armWatchWant_{0}; bool armSide_ = false; unsigned long long armWatchLater_ = 0; void WatchArm(int why); uint64_t openTail_ = 0; void TickOpenTail(unsigned long long now); void LookAtArm(unsigned long long now); void SayArm();
+    RealOpen realOpen_; bool realOff_ = false, realNot_ = false; std::atomic<int> openDone_{0};   // 1 open for our player too, 2 only seen open
+    bool SendTo(uintptr_t thing, uintptr_t as, uintptr_t sender, const Heard& h); void SayCalls(const char* when);
+    bool RealOpenBegin(unsigned long long now, uintptr_t her); void RealOpenTick(unsigned long long now, uintptr_t her); void SayContainer(const char* when, uint64_t thing);
+    std::string LoadState();   // for the log of a load that does not end
+    void WatchParts(unsigned long long now, uint64_t thing, uint64_t clip, bool hers, float length); void TickParts(unsigned long long now);
+    std::vector<std::pair<Opened, Place>> openKnown_; uint64_t openNear_ = 0; int herWay_ = 0; Lately openLately_; bool openSure_ = false, deathWatch_ = false;
+    void HandOut(unsigned long long now, uintptr_t her, uint64_t gesture); void TickHand(unsigned long long now, uintptr_t her); int herReachTry_ = 0; const Hand* ownHand_ = nullptr;
+    ReachWatch reachWatch_; std::vector<Reach> reachOut_, reachIn_; std::mutex reachMu_; std::atomic<uint64_t> ownReach_{0}; std::atomic<bool> copyGiven_{false};
+    uint64_t reachThing_ = 0, reachSeen_[6] = {}, herReach_ = 0; bool reachThere_ = false; int reachRows_ = 0; unsigned long long herReachAt_ = 0; char reachLayers_[1024] = {};
     // Attack records from the attack hooks (core/combat.h): named on the game fiber and logged, alike ones merged.
     void QueueLogAttacks(std::vector<AttackRecord> recs, uint32_t droppedFromRing);
-    std::vector<std::pair<uint64_t, std::string>> TakePickupOut();
     void QueuePickupCheck(uint64_t sid, const std::string& name, bool despawn);
-    std::vector<std::pair<uint64_t, std::string>> pickupOut_;
     std::mutex enemyMu_;
     std::vector<EnemyState> enemyOut_;
     std::vector<EnemyState> placesOut_; uint32_t placesEpoch_ = 0;   // with enemyMu_
@@ -347,7 +376,20 @@ public:
     SprintFollow sprint_; SprintFollow::Way sprintWaySaid_ = SprintFollow::kWays; bool sprintProvenSaid_ = false, sprintRestSaid_ = false;
     float partnerSpeed_ = 0; std::atomic<bool> sprintQueued_{false};
     void QueueCloneSprint();
+    MoveFollow move_;                          // guarded by cloneMu_
+    std::atomic<uint64_t> partnerDoor_{0};     // the door the partner opens, by name
     DoorFollow door_;                          // guarded by cloneMu_
+    std::atomic<int> doorAsk_{0}, ladderAsk_{0}; std::atomic<uint64_t> ownNear_{0}; std::atomic<unsigned long long> ownNearAt_{0}; bool ownDoor_ = false; int doorFaults_ = 0;   // the last four: script context
+public:
+    uint64_t OwnNear() const;   // what our player could use now
+    void SetPartnerDoor(uint64_t state, uint64_t name) { if (state == kStateDoor) partnerDoor_ = name; }
+    void WatchStoryPartner(unsigned long long now, uint64_t own);
+    void TickStorySwap(unsigned long long now, uint64_t own);
+    void TickSceneHelp(unsigned long long now, uintptr_t me, uintptr_t dina, uintptr_t clone, bool ours, bool cine, bool scripted);
+    void ShowStoryDina(uintptr_t dina, bool visible, bool news);   // script context
+    void AskDoor(uintptr_t p1, int way);
+    void AskLadder(uintptr_t p1, int way);
+    void WatchOwnDoor(unsigned long long now, uint64_t state);
     uint64_t ownDoorPrev_ = 0;
     std::mutex ownPlaceMu_; Vec3 ownPlace_; float ownPlaceYaw_ = 0; uint64_t ownPlaceAt_ = 0;
     GlideStep glide_; uint64_t glideAt_ = 0; float glideDt_ = 0; Vec3 glideFrom_, glideStep_;   // her update only
@@ -559,12 +601,62 @@ public:
     void ReadOwnMelee(uintptr_t p0, CombatReading& own);
     uint64_t EnemyOf(uint64_t value);       // a process or an id that names a known enemy: its id
     int StartPair(uint64_t foe, uint64_t action);
+    void WatchOwnView(unsigned long long now, uintptr_t me, uint64_t own);
+    void FreeOwnView();                       // "soltar": asks the game to let go of our camera
+    ViewStuck viewStuck_; std::atomic<bool> viewStuckNews_{false};
+    static void HidePrompts();   // every frame
+    void WatchBlowView(unsigned long long now, uintptr_t p0, bool on);
+    void SayBlowView();
+    struct BlowView { unsigned long long from = 0, until = 0; float yaw = 0, turned = 0, least = 99, most = 0; } blowView_[2];
+    bool blowViewOn_ = false;
+    std::atomic<unsigned long long> blowViewUntil_{0};
+    void WatchPrompts();
+    struct PromptHide { std::atomic<unsigned long long> until{0}; std::atomic<unsigned> asked{0}, frames{0}, on{0}; std::atomic<bool> off{false}; } promptHide_[2];   // 0 holding, 1 blows
+    void HideBlowPrompt(unsigned long long now, uint64_t ownState, uintptr_t p0, uintptr_t p1);
+    bool blowPromptHide_ = false;
+    unsigned long long blowPromptNext_ = 0;
+    std::atomic<uint64_t> cloneHitSid_{0}, cloneHitAt_{0};   // her last blow that touched an enemy here
+    std::atomic<int> cloneHits_{0};
+    std::atomic<uint64_t> partnerBlows_[3] = {};   // the last moves the partner made, newest first
+    void TraceCloneBlow(uint64_t state, uint64_t action);
+    uint64_t cloneBlowSeen_[4] = {};
+    int cloneShots_ = 0;
     MeleePair::Do CloneBlow(unsigned long long now, uintptr_t p0, uintptr_t p1, uint64_t action, uint8_t seq);
     bool PlaceEnemy(uint64_t sid, const Vec3& at, float yaw);
     bool MeleeBusy(uint64_t sid) const { return sid && (pair_.Busy(sid) || sid == ownFoe_); }
     void TickHeal(unsigned long long now, uintptr_t p1, const CombatReading& her);
     void WatchBody(uint64_t sid, uintptr_t proc, const char* whose);
     MeleePair pair_; HoldRelease holdRelease_; HealReplay healReplay_;
+    // What she does, for the solo partner (core/solopartner.h). Any thread.
+    SoloClone ReadSoloClone();
+    // Knocked down and picked up again (core/downed.h). The main loop orders, the game's own calls carry it out: the switches
+    // that count for one frame in every frame, the rest from a script. The calls and what they take are those of Twelve Weeks.
+    struct DownOrders { bool guard = false, down = false, helping = false, reach = false, standing = false, die = false, herGuard = false, herDown = false, herHelps = false; int health = 0; bool herDead = false; float done = 0, herDone = 0; };   // done: of the picking up, 0 .. 1
+    void OrderDown(const DownOrders& o);
+    float OwnHealth() const;                  // < 0: not known
+    void DownFrame();                         // every frame
+    void DownScript(const DownOrders& o);
+    std::mutex downMu_; DownOrders downNow_; unsigned long long downAt_ = 0, downAsk_ = 0;
+    std::atomic<float> downHp_{-1.f}; std::atomic<unsigned long long> downHpAt_{0}; std::atomic<bool> downQueued_{false};
+    bool downWas_ = false, downHelpWas_ = false, downHerHelpWas_ = false, downGuardWas_ = false, downHerGuardWas_ = false, downHerWas_ = false;   // script context, and so are these
+    unsigned long long downGuardAt_ = 0, downHerGuardAt_ = 0, downProneAt_ = 0, downHerProneAt_ = 0, downKillAt_ = 0, downSince_ = 0, downHerStand_ = 0, downStandUp_ = 0; bool downCrouched_ = false, downDying_ = false;
+    bool ShowDown(unsigned index, uintptr_t me, uintptr_t other, bool down, bool helping, bool dead, float done, bool cared);   // our own animations (core/bodypose.h)
+    struct DownShow { bool down = false, lay = false; unsigned long long upUntil = 0, at = 0, rowAt = 0; Vec3 pos; float speed = 0; } downShow_[2];
+    // One Dina at a time (core/storyswap.h): asked for; whether hers is the story's turn; where she ended, once.
+    std::atomic<bool> swapOn_{false};
+    bool SwapScene() const { return swapShown_ == static_cast<int>(StorySwap::Show::Story); }
+    std::optional<Vec3> TakeSwapEnd() { std::lock_guard lk(swapMu_); return std::exchange(swapEnd_, std::nullopt); }
+    std::atomic<int> swapShown_{0};
+    std::mutex swapMu_; std::optional<Vec3> swapEnd_;
+    StorySwap swap_; uint32_t swapDina_ = 0, swapClone_ = 0;   // ids
+    unsigned long long swapAt_ = 0, swapLookAt_ = 0, swapFixAt_ = 0;   // script context
+    std::unordered_map<uint32_t, uint32_t> swapGear_;   // what of hers was hidden, by id, with the meshes it showed (game fiber)
+    uint32_t swapBody_ = 0; uint32_t swapBodyOf_ = 0;   // the meshes her body showed (script context)
+    std::atomic<bool> copyOn_{false};     // our pose goes to the other PC and theirs to the clone (mod/anim_copy.h)
+    std::atomic<bool> copyLoop_{false};   // alone: the clone's own pose goes all that way and back to her
+    std::atomic<bool> helpOn_{false}, helping_{false};   // the clone plays the story Dina's part of a help up / does so now
+    SceneHelp help_; uint32_t helpClone_ = 0, helpDina_ = 0; unsigned long long helpHideAt_ = 0;   // script context
+    SoloClone soloClone_; int meleeFaults_ = 0;   // the first with combatMu_, the other script context
     uint64_t ownFoe_ = 0; int foeRows_ = 0; uint64_t foeSeen_[4] = {};
     int pairFaults_ = 0; std::atomic<unsigned long long> quietBUntil_{0}; MeleePair::Do pairSaid_ = MeleePair::Do::Wait; uint8_t pairSaidSeq_ = 0;
     std::optional<MeleeFoe> ownMeleeFoe_, partnerFoe_;   // guarded by combatMu_

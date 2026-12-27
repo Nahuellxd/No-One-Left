@@ -1,0 +1,68 @@
+TLOU-COOP
+Based on tlou2-coop, Copyright (C) 2026 Awperati - https://github.com/Awperati/tlou2-coop (GPL-3.0)
+Based on Twelve Weeks by Kellie - https://github.com/kelliex3/Twelve-Weeks (GPL-3.0)
+
+This is a modified work. It is not Twelve Weeks, and its authors neither made nor endorse it.
+
+Parts adapted from Twelve Weeks (revision a3ed041a90556d9d2cc99ee9d6204d7caad144e4, winmm/src/net/anim), modified 2026-12-26:
+  src/core/animlist.h, src/mod/anim_copy.cpp
+Also adapted (revision a3ed041a, tools/ext/t2r-ext.c, downed and revive), modified 2026-12-27:
+  src/core/downed.h, and DownFrame / DownScript in src/mod/game_bridge.cpp
+Also adapted (revision a3ed041a, tools/ext/glass.c, breakable glass), modified 2026-12-27:
+  src/core/glass.h, src/mod/glass.h, src/mod/glass.cpp
+  the kinds of a value in an event (winmm/src/engine/script.hpp) in Heard, src/core/reach.h
+  the settings of an animation (tools/ext/paired.c) in AnimSetting, src/core/reach.h
+Also adapted (revision a3ed041a, winmm/src/engine/script.cpp and animate_now in tools/ext/t2r-ext.c), modified 2026-12-27:
+  ClipOf / ClipLength / PlayClip in src/mod/game_bridge.cpp
+Also adapted (revision a3ed041a, tools/ext/supplybox.c BOXC and bog_play), modified 2026-12-27:
+  kHands / PickHand in src/core/reach.h
+Also adapted (revision a3ed041a, tools/ext/paired.c and paired.h psync_bf / psync_animate / psync_expected / psync_phase, supplybox.c gesture_ call,
+  containers.c joint names), modified 2026-12-27: ClipRun in src/core/reach.h (mv3_anim.c: phase and speed of a clip, start phase of animate_), Frame / BodyAt / PhaseOf / PartOf / PlayClip / GestureWithParams in src/mod/game_bridge.cpp
+Learned from it (winmm/src/net/anim, tools/part1/p1_skel.py, tools/features/skw.py), 2026-12-27: how a pose is kept and restored, and
+  where the joints are: ShowOwn / ReadRig in src/mod/anim_copy.cpp. The animations themselves (src/core/bodypose.h) are original.
+
+Its notice follows in full.
+
+------------------------------------------------------------------------------
+Twelve Weeks
+Copyright (C) Kellie and the Twelve Weeks contributors
+https://twelve-weeks.com
+https://github.com/kelliex3/Twelve-Weeks
+
+Twelve Weeks is free software under the GNU General Public License, version 3
+(see LICENSE), with the additional term below.
+
+
+ATTRIBUTION IS MANDATORY
+(additional term under section 7(b) of the GNU GPL version 3)
+
+If you use Twelve Weeks, or any part of it, as the base for your own work, you
+must credit Twelve Weeks. This covers forks, mods, frameworks, servers,
+launchers, libraries, tools and any other work that contains, is built on or
+is ported from this code, its tools, its network protocol implementation or
+its documentation, in whole or in part, modified or not.
+
+To credit it, you must:
+
+1. Keep this NOTICE file and every copyright and author notice in the source
+   files you use.
+
+2. Put this attribution in the README (or main description page) of your
+   project, where readers see it without searching:
+
+       Based on Twelve Weeks by Kellie - https://github.com/kelliex3/Twelve-Weeks
+
+3. Show the same attribution in the Appropriate Legal Notices of your work
+   (as defined in section 0 of the GPL): its credits screen, about page or
+   about box, release / download page, and --version or help output if it
+   has one.
+
+4. Mark your work as modified and do not present it as Twelve Weeks or as
+   made or endorsed by the Twelve Weeks authors (section 7(c)).
+
+This term is permitted by section 7 of the GPL, so it may not be removed from
+copies or modified versions. Conveying a work that leaves the attribution out
+is a breach of the license and ends your rights under it (section 8).
+------------------------------------------------------------------------------
+The prints of the game's functions checked in src/mod/anim_copy.cpp come from tlou2-no-return-coop by AlienEdam -
+https://github.com/AlienEdam/tlou2-no-return-coop (GPL-3.0).
