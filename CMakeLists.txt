@@ -27,6 +27,8 @@ add_library(coop_mod SHARED
     src/mod/overlay.cpp
     src/mod/main_thread.cpp
     src/mod/fiber_hook.cpp
+    src/mod/anim_copy.cpp
+    src/mod/glass.cpp
     src/mod/hw_watch.cpp
     src/mod/input_inject.cpp
 )
@@ -86,7 +88,7 @@ foreach(t seh_test bagmotion_test meleeswing_test throwimpact_test bag_phase_his
           combat_weapon_gate_test enemy_report_outbox_test enemyscene_test flightwire_test integrated_test
           quickthrow_test throwcompare_test throwcontact_test throwdiag_test throwemit_test throwid_test
           throwpanel_test throwpayload_test throwphysics_test throwref_test throwroutines_test throwsite_test
-          throwstep_test throwtrack_test wishhold_test enemyplace_test glide_test shotray_test follow_test start_test meleepair_test)
+          glass_test reach_test throwstep_test throwtrack_test wishhold_test enemyplace_test glide_test shotray_test follow_test start_test meleepair_test solopartner_test solotour_test viewstuck_test movefollow_test storyswap_test scenehelp_test animlist_test animwire_test downed_test simlink_test bodypose_test)
     add_executable(coop_${t} tests/${t}.cpp)
     target_link_libraries(coop_${t} PRIVATE coop_core)
     target_compile_options(coop_${t} PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)

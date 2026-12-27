@@ -18,7 +18,7 @@ for file in tests/tests.cpp tests/fuzz.cpp tests/patch_race.cpp tests/module_loa
     "$gcc" "${flags[@]}" -static "$file" "${core[@]}" -lws2_32 -o "$out/coop_$(basename "$file" .cpp).exe"
 done
 mod=()
-for unit in dllmain game_bridge log sigscan overlay main_thread fiber_hook hw_watch input_inject; do
+for unit in dllmain game_bridge log sigscan overlay main_thread fiber_hook anim_copy glass hw_watch input_inject; do
     clang++-19 --target=x86_64-w64-windows-gnu --sysroot="$root" \
         -isystem "$cpp" -isystem "$cpp/x86_64-w64-mingw32" -isystem "$root/x86_64-w64-mingw32/include" \
         -fms-extensions -DUNICODE -D_UNICODE -DNOMINMAX "${flags[@]}" \

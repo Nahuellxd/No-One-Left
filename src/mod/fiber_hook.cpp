@@ -1,5 +1,6 @@
 #include <intrin.h>
 #include "core/regionstub.h"
+#include "core/reach.h"
 #include "core/wishhold.h"
 #include "core/combatsync.h"
 #include "core/fiberlocal.h"
@@ -9,6 +10,8 @@
 #include <cmath>
 #include <intrin.h>
 #include "mod/fiber_hook.h"
+#include "mod/anim_copy.h"
+#include "mod/glass.h"
 #include "mod/log.h"
 #include "mod/code_patch.h"
 #include "core/throwid.h"
@@ -30,6 +33,12 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#ifdef _MSC_VER
+#include <intrin.h>
+#define COOP_RETURN_ADDRESS() _ReturnAddress()
+#else
+#define COOP_RETURN_ADDRESS() __builtin_return_address(0)
+#endif
 
 namespace coop {
 
@@ -181,9 +190,11 @@ uint8_t* g_phaseTramp = nullptr;
 std::atomic<bool> g_phaseInstalled{false};
 using PhaseFn = bool (*)(void*);
 
+std::atomic<void (*)()> g_frameTask{nullptr};
 extern "C" bool HookedTaskUpdate(void* self) {
     ++g_inside;
     if (g_pending && OnGameFiber()) Drain(1);
+    if (const auto fn = g_frameTask.load(); fn && OnGameFiber()) fn();
     bool r = reinterpret_cast<PhaseFn>(g_phaseTramp)(self);
     --g_inside;
     return r;
@@ -264,11 +275,65 @@ std::vector<std::pair<uintptr_t, uint32_t>> NativeTraceDump() {
 }
 namespace {
 
+// One script that opens something for the partner: see ScriptFor in fiber_hook.h.
+using WhereFn = uintptr_t (*)();
+std::atomic<WhereFn> g_forScript{nullptr}, g_forClone{nullptr};
+std::atomic<unsigned long long> g_forUntil{0};
+std::atomic<unsigned> g_forCalls{0};
+struct ForSlot { std::atomic<uintptr_t> native{0}; std::atomic<unsigned> times{0}; std::atomic<bool> named{false}; };
+ForSlot g_forSeen[192];
+std::atomic<uintptr_t> g_scriptAsker{0};
+// The scripts the call comes from, as the game itself asks (0xD4F06A compares it with a process's own before removing that process).
+struct Askers { uintptr_t v[3] = {}; bool Has(uintptr_t s) const { return s && (v[0] == s || v[1] == s || v[2] == s); } };
+Askers WhoAsks(void* callCtx) {
+    Askers a; const uintptr_t ctx = g_ssContext ? g_ssContext() : reinterpret_cast<uintptr_t>(callCtx);
+    int32_t idx = -1;
+    if (!ctx || !LooksLikeSsContext(ctx, &idx) || idx < 0) return a;
+    __try { if (const auto ask = reinterpret_cast<uintptr_t (*)(uintptr_t, int)>(g_scriptAsker.load()); ask) a.v[0] = ask(ctx, -1);
+        a.v[1] = *reinterpret_cast<const uintptr_t*>(ctx + 8 + 56ull * idx); a.v[2] = *reinterpret_cast<const uintptr_t*>(ctx + 16 + 56ull * idx); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return a;
+}
+std::atomic<uintptr_t> g_forAnimate{0};
+constexpr struct { const char* name; PadAsk ask; } kPadNatives[] = {{"joypad-command-active?", PadAsk::Button}, {"get-joypad-stick-intensity", PadAsk::Stick}, {"joypad-stick-deflected-towards-object?", PadAsk::Towards}, {"interactable-draw-icon", PadAsk::Icon}, {"joypad-disable-all-commands-except", PadAsk::Block}};
+std::atomic<uintptr_t> g_forPad[std::size(kPadNatives)]{}; std::atomic<bool> g_forLeave{false}; std::atomic<char> g_forAnswer{1};
+// The settings of an animation: a list of places, 16 bytes apart. Just made by the script for this one call, so they are changed where they are.
+void SettingsForHer(const uint64_t* v) {
+    __try {
+        const auto* list = *reinterpret_cast<AnimSetting** const*>(v[2]); if (!list) return;
+        for (int i = 0; i < 12; ++i) { AnimSetting* const s = list[i]; if (!s || (i && s != list[i - 1] + 1)) break; ForHer(*s); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+bool CopyValues(void* argv, unsigned argc, uint64_t* own) {
+    __try { return SpeakOfClone(static_cast<const uint64_t*>(argv), argc, own, 24); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void NoteFor(uintptr_t native, bool named) {
+    ++g_forCalls;
+    for (auto& s : g_forSeen) {
+        uintptr_t none = 0;
+        if (s.native.load() == native || s.native.compare_exchange_strong(none, native) || none == native) { ++s.times; if (named) s.named = true; return; }
+    }
+}
+char InvokeFor(void* self, void* argv, unsigned argc, void* out, void* ctx) {
+    const auto call = [&](void* v) { return reinterpret_cast<InvokeFn>(g_nativeTramp)(self, v, argc, out, ctx); };
+    const WhereFn where = g_forClone.load(); const uintptr_t clone = where ? where() : 0; if (!clone) return call(argv);
+    uint64_t own[24]; const bool named = CopyValues(argv, argc, own); const auto native = reinterpret_cast<uintptr_t>(self);
+    NoteFor(native, named);
+    for (size_t i = 0; i < std::size(kPadNatives); ++i) if (g_forPad[i].load(std::memory_order_relaxed) == native) { if (out) *static_cast<uint64_t*>(out) = PadAnswer(kPadNatives[i].ask, g_forLeave); return g_forAnswer; }
+    if (native == g_forAnimate.load(std::memory_order_relaxed) && argc >= 3 && argc <= 24 && own[2] > 0x10000) SettingsForHer(own);
+    const uintptr_t fiber = RunningFiber(), before = g_playerOverride.Get(fiber, 0);
+    g_playerOverride.Set(fiber, clone);
+    const char r = call(named ? own : argv); g_forAnswer = r;
+    if (before) g_playerOverride.Set(fiber, before); else g_playerOverride.Clear(fiber);
+    return r;
+}
+
 extern "C" char HookedNativeInvoke(void* self, void* argv, unsigned argc, void* out, void* ctx) {
     ++g_inside;
     TraceNative(self, argv, argc);
     if (g_scriptPending && OnGameFiber() && InStateScript(ctx)) Drain(2);
-    char r = reinterpret_cast<InvokeFn>(g_nativeTramp)(self, argv, argc, out, ctx);
+    const WhereFn of = g_forScript.load(std::memory_order_relaxed); const uintptr_t script = of && InStateScript(ctx) ? of() : 0;
+    const char r = script && GetTickCount64() < g_forUntil.load() && WhoAsks(ctx).Has(script) ? InvokeFor(self, argv, argc, out, ctx) : reinterpret_cast<InvokeFn>(g_nativeTramp)(self, argv, argc, out, ctx);
     --g_inside;
     return r;
 }
@@ -817,6 +882,7 @@ std::atomic<bool> g_cloneAimHeld{false};   // combat sync: her NdPlayerJoypad ai
 } // namespace
 // The player whose Player::Active::Update is running on this fiber (-1 outside one).
 static FiberLocal<int> g_updatingPlayer;
+static FiberLocal<int> g_statePlayer;   // the same for a whole state update (HookedMoveUpdate)
 static int UpdatingPlayer() { return g_updatingPlayer.Used() ? g_updatingPlayer.Get(RunningFiber(), -1) : -1; }
 static void SetUpdatingPlayer(int index) { if (index < 0) g_updatingPlayer.Clear(RunningFiber()); else g_updatingPlayer.Set(RunningFiber(), index); }
 namespace {
@@ -926,13 +992,18 @@ void NoteQueue(uintptr_t player) {   // reads only
         r.ready=true; return;
     }
 }
+int MovePlayer(uint64_t self, uintptr_t& player) {
+    __try { player=Peek<uintptr_t>(self+8); return Peek<int>(player+21800); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+void SetStatePlayer(int index) { if (index < 0) g_statePlayer.Clear(RunningFiber()); else g_statePlayer.Set(RunningFiber(), index); }
 uint64_t HookedMoveUpdate(uint64_t self) {
-    if (GetTickCount64()<g_moveHoldUntil.load()) {
-        uintptr_t player=0; int index=-1;
-        __try { player=Peek<uintptr_t>(self+8); index=Peek<int>(player+21800); } __except (EXCEPTION_EXECUTE_HANDLER) { index=-1; }
-        if (index==1) { ++g_moveHeld; NoteQueue(player); return HookedActiveUpdate(self); }
-    }
-    return reinterpret_cast<ActFn>(g_moveTramp)(self);
+    uintptr_t player=0; const int index=MovePlayer(self,player);
+    if (index==1 && GetTickCount64()<g_moveHoldUntil.load()) { ++g_moveHeld; NoteQueue(player); return HookedActiveUpdate(self); }
+    if (index!=1) return reinterpret_cast<ActFn>(g_moveTramp)(self);
+    SetStatePlayer(1);   // for the notes on command groups
+    const uint64_t r=reinterpret_cast<ActFn>(g_moveTramp)(self);
+    SetStatePlayer(-1);
+    return r;
 }
 } // namespace
 bool MoveHoldInstall() {
@@ -1191,13 +1262,30 @@ uint8_t g_pushSaved[14], g_popSaved[12];
 uintptr_t g_pushTarget = 0, g_popTarget = 0;
 std::atomic<uint32_t> g_groupSkips{0};
 uintptr_t g_popJump = 0;   // GroupStack::Pop, the pop wrapper's jump target
-std::string Place(uintptr_t a);
+std::string CodePlace(uintptr_t a);
+// Whose push or pop it most likely is, only to be written down: what is left out is still decided by UpdatingPlayer() alone,
+// because a push and its pop must be judged alike or a group stays on for good. Work done for one of the two by name comes first (natives run inside whatever the game is doing); then
+// the state update, which runs a good part before it gets to Active::Update (HookedMoveUpdate); then Active::Update itself.
+int GroupPlayer() {
+    if (g_playerOverride.Used()) if (const uintptr_t p = g_playerOverride.Get(RunningFiber(), 0)) return Read<int>(p + 21800).value_or(0);
+    if (g_statePlayer.Used()) if (const int i = g_statePlayer.Get(RunningFiber(), -1); i >= 0) return i;
+    return UpdatingPlayer();
+}
+// What stays pushed: 0 ours, 1 carried out although it was most likely hers, 2 left out. What a note leaves behind shows here.
+struct GroupRow { std::atomic<uint64_t> id{0}; std::atomic<int> net[3]{}; } g_groups[96];
+void NoteGroup(uint64_t id, int who, int by) {
+    if (id) for (auto& g : g_groups) { uint64_t z = 0; if (g.id.load() == id || g.id.compare_exchange_strong(z, id) || z == id) { g.net[who] += by; return; } }
+}
 uint64_t HookedGroupPush(uint64_t mgr, uint64_t group, uint64_t a3, uint64_t a4) {
-    if (UpdatingPlayer() > 0) { ++g_groupSkips; return 0; }
+    const bool out = UpdatingPlayer() > 0;
+    NoteGroup(group, out ? 2 : GroupPlayer() > 0, 1);
+    if (out) { ++g_groupSkips; return 0; }
     return reinterpret_cast<GroupFn>(g_pushTramp)(mgr, group, a3, a4);
 }
 uint64_t HookedGroupPop(uint64_t mgr, uint64_t group, uint64_t a3, uint64_t a4) {
-    if (UpdatingPlayer() > 0) { ++g_groupSkips; return 0; }
+    const bool out = UpdatingPlayer() > 0;
+    NoteGroup(group, out ? 2 : GroupPlayer() > 0, -1);
+    if (out) { ++g_groupSkips; return 0; }
     // The original is `add rcx,88h; jmp GroupStack::Pop` (a relative jump, not copyable): call Pop directly.
     return reinterpret_cast<GroupFn>(g_popJump)(mgr + 0x88, group, a3, a4);
 }
@@ -1229,6 +1317,11 @@ bool CommandGroupHooksInstall(uintptr_t push, uintptr_t pop) {
     return g_pushTarget != 0;
 }
 uint32_t CommandGroupSkips() { return g_groupSkips.load(); }
+std::string CommandGroupsOn() {
+    std::string out; char b[64];
+    for (auto& g : g_groups) if (const uint64_t id = g.id.load()) if (const int o = g.net[0], h = g.net[1], l = g.net[2]; o > 0 || h > 0 || l > 0) { snprintf(b, sizeof b, " %016llx:%d/%d/%d", static_cast<unsigned long long>(id), o, h, l); out += b; }
+    return out;
+}
 
 // ProcessPickup::PickedUp::Enter (sub_14088FBF0; state, pickup process at state+8): an item
 // pickup was taken here. Log-only sync for now (M6 pickups): the process goes to the main loop,
@@ -1239,13 +1332,21 @@ uint8_t* g_pickTramp2 = nullptr;
 uint8_t g_pickSaved2[14];
 uintptr_t g_pickTarget2 = 0;
 std::mutex g_pickMu;
-std::vector<uintptr_t> g_picked;
+std::vector<PickedUp> g_picked; std::atomic<uint32_t> g_pickedCount{0};
 uintptr_t ReadStateProcess(uint64_t state) {
     __try { return *reinterpret_cast<uintptr_t*>(state + 8); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
+void NameOfPicked(uintptr_t proc, char (&out)[96]) {
+    __try {
+        const char* n = reinterpret_cast<const char* (*)(uintptr_t)>(*reinterpret_cast<uintptr_t*>(*reinterpret_cast<uintptr_t*>(proc) + 40))(proc);
+        for (int i = 0; n && i < 95 && n[i] > 0x20 && n[i] < 0x7F; ++i) out[i] = n[i];
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
+}
 uint64_t HookedPickedUp(uint64_t state, uint64_t a2) {
-    uintptr_t proc = ReadStateProcess(state);
-    if (proc) { std::lock_guard lk(g_pickMu); if (g_picked.size() < 64) g_picked.push_back(proc); }
+    ++g_pickedCount;
+    PickedUp p{};
+    if (const uintptr_t proc = ReadStateProcess(state)) NameOfPicked(proc, p.name);
+    { std::lock_guard lk(g_pickMu); if (g_picked.size() < 64) g_picked.push_back(p); }
     return reinterpret_cast<PickedFn>(g_pickTramp2)(state, a2);
 }
 } // namespace
@@ -1260,7 +1361,8 @@ bool PickupHookInstall(uintptr_t target) {
     Log("pickup hook: ProcessPickup::PickedUp::Enter hooked (log-only sync)");
     return true;
 }
-std::vector<uintptr_t> TakePickedUp() { std::lock_guard lk(g_pickMu); return std::exchange(g_picked, {}); }
+uint32_t PickedUpCount() { return g_pickedCount; }
+std::vector<PickedUp> TakePickedUp() { std::lock_guard lk(g_pickMu); return std::exchange(g_picked, {}); }
 
 // Friendly fire and the clone's hits (core/combat.h). Every attack is an "attack" event with an
 // AttackInfo: SendAttack (sub_1403921E0) and PostAttack (sub_140392070) take (AttackInfo*, target
@@ -1896,6 +1998,7 @@ uint64_t HookedRelease(uint64_t ctl, float a2) {
 }
 // Whose launch (core/throwowner.h). The players' handles come from the mod's own thread every tick; their processes move
 // in memory, so they are resolved here.
+std::atomic<uint64_t> g_cloneSid{0};   // what scripts call her
 std::atomic<uintptr_t> g_throwNode[2]{};
 std::atomic<uint32_t> g_throwPid[2]{};
 struct LaunchNote {
@@ -2293,7 +2396,7 @@ LONG CALLBACK FaultWatch(EXCEPTION_POINTERS* e) {
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
-std::string Place(uintptr_t a) {
+std::string CodePlace(uintptr_t a) {
     char b[80]; const auto image=MainModule();
     HMODULE m=nullptr; wchar_t path[MAX_PATH]{};
     if (a>=image.base && a<image.base+image.size) snprintf(b,sizeof b," +0x%llx",(unsigned long long)(a-image.base));
@@ -2325,8 +2428,8 @@ void FaultWatchLog() {
     if (!g_faultWatch) return;
     for (auto& n:g_faultNotes) {
         if (!n.ready.exchange(false)) continue;
-        std::string calls; for (auto c:n.calls) if (c) calls+=Place(c);
-        Log("faultwatch: code %08lx at%s data %llx thread %lu callers:%s",n.code,Place(n.at).c_str(),(unsigned long long)n.data,n.tid,calls.c_str());
+        std::string calls; for (auto c:n.calls) if (c) calls+=CodePlace(c);
+        Log("faultwatch: code %08lx at%s data %llx thread %lu callers:%s",n.code,CodePlace(n.at).c_str(),(unsigned long long)n.data,n.tid,calls.c_str());
         if (n.code==0x80000003) Log("faultwatch: the game checked:%s",AssertWords(n.at).c_str());
     }
 }
@@ -2391,7 +2494,8 @@ std::atomic<uintptr_t> g_playerTable{0}, g_wishList{0}, g_wishEntry{0}, g_herNod
 // Runs in the exception handler: plain reads, guarded by RecordStack.
 template<class T> T Raw(uintptr_t at) { return *reinterpret_cast<const T*>(at); }
 bool TakeKill(const void* c,uint64_t* d) {
-    const auto table=g_playerTable.load(); const auto id=Raw<uint32_t>(static_cast<const CONTEXT*>(c)->Rcx+0x94);
+    const auto table=g_playerTable.load(), who=static_cast<uintptr_t>(static_cast<const CONTEXT*>(c)->Rcx);
+    const auto id=who?Raw<uint32_t>(who+0x94):0u;   // seen with nobody there
     d[1]=id; return table && id && id==Raw<uint32_t>(table+16+8);
 }
 bool TakeList(const void*,uint64_t* d) {
@@ -2416,8 +2520,8 @@ void WatchLog() {
     static std::set<uintptr_t> dumped;
     for (const auto& h:HwWatchStacks()) {
         const int kind=h.slot&3;
-        std::string calls; for (auto c:h.callers) if (c) calls+=Place(c);
-        Log("watch: %s at%s thread %u callers:%s",kWatch[kind],Place(h.at).c_str(),h.thread,calls.c_str());
+        std::string calls; for (auto c:h.callers) if (c) calls+=CodePlace(c);
+        Log("watch: %s at%s thread %u callers:%s",kWatch[kind],CodePlace(h.at).c_str(),h.thread,calls.c_str());
         int left=8; const auto image=MainModule();
         for (auto c:h.callers) {
             DWORD64 base=0; const auto* f=c?RtlLookupFunctionEntry(c,&base,nullptr):nullptr;
@@ -2581,7 +2685,7 @@ void ProbeDrain() {
     static unsigned notes=0;
     for (auto& n:g_launchNotes) {
         if (n.state.load()!=2) continue;
-        std::string calls; for (auto* c:n.calls) if (c) calls+=Place(reinterpret_cast<uintptr_t>(c));
+        std::string calls; for (auto* c:n.calls) if (c) calls+=CodePlace(reinterpret_cast<uintptr_t>(c));
         Log("throwowner: launch %u is player %d's; named in self %u arg %u object %u, hand to player 0 %.2f m, player 1 %.2f m; callers:%s",
             ++notes,n.owner,n.e.self,n.e.arg,n.e.held,n.e.distance[0],n.e.distance[1],calls.c_str());
         if (notes<=8) {
@@ -2614,6 +2718,7 @@ std::optional<ThrowImpact> TakeOwnImpact() {
     auto i=g_ownImpacts.front(); g_ownImpacts.pop_front(); return i;
 }
 void SetThrowPlayers(uintptr_t own,uintptr_t clone) {
+    g_cloneSid=clone?Read<uint64_t>(clone+0xC0).value_or(0):0;
     int k=0;
     for (uintptr_t p:{own,clone}) {
         const auto node=p?Read<uintptr_t>(p+0x80):std::nullopt; const auto id=p?Read<uint32_t>(p+0x94):std::nullopt;
@@ -2835,7 +2940,7 @@ void AimTraceLog(bool counts) {
         const uint32_t own = c.n[0].load(), hers = c.n[1].load();
         if (own == c.logged[0] && hers == c.logged[1]) continue;
         c.logged[0] = own; c.logged[1] = hers;
-        Log("aimask: %s from%s own %u clone %u", kAsk[key >> 60], Place(key & ~(15ull << 60)).c_str(), own, hers);
+        Log("aimask: %s from%s own %u clone %u", kAsk[key >> 60], CodePlace(key & ~(15ull << 60)).c_str(), own, hers);
     }
     for (int pass = 0; pass < 2 && left > 0; ++pass) for (auto& c : g_aimCallers) {
         const auto key = c.key.load(); const uintptr_t from = key & ~(15ull << 60); const auto kind = key >> 60;
@@ -2921,20 +3026,91 @@ void LogCodeAt(const char* name, uintptr_t inside, size_t most, std::set<uintptr
     if (f && base == image.base && done.insert(base + f->BeginAddress).second) LogCode(name, base + f->BeginAddress, most);
 }
 }
-// Read only, for what a log has not answered yet: where start-melee-action broke off (v8, 17:29:58) and the check that
-// stopped the friend's game twelve seconds later.
-void LogNextStepCode() {
-    static bool once = false; if (once) return; once = true;
-    const auto image = MainModule(); std::set<uintptr_t> done;
-    for (const uint32_t rva : {0x133F9AAu, 0x133FBBFu, 0x133F558u, 0x135667Bu, 0x1355E04u, 0xE2E593u, 0xEB93B7u, 0xEFA6B8u}) LogCodeAt("crash-v8", image.base + rva, 3072, done);
+void LogCodeOnce(const char* name, uintptr_t inside, size_t most) { static std::set<uintptr_t> done; LogCodeAt(name, inside, most, done); }   // script context
+void SetFrameTask(void (*fn)()) { g_frameTask = fn; }
+// Whether a native is one of the game's switches that take nothing and count for one frame, by its whole code: it must be
+// player-block-melee-prompts byte for byte, but for the addresses, the name of the request and nothing else.
+bool OneFrameSwitch(const char* name) {
+    const uintptr_t known = NativeByName("player-block-melee-prompts"), at = NativeByName(name);
+    const auto a = known ? Read<std::array<uint8_t, 123>>(known) : std::nullopt, b = at ? Read<std::array<uint8_t, 123>>(at) : std::nullopt;
+    if (!a || !b || !PromptSwitch("player-block-melee-prompts")) return false;
+    static constexpr struct { int from, n; } skip[] = {{0x11, 4}, {0x1B, 4}, {0x23, 4}, {0x3D, 8}, {0x5C, 4}, {0x67, 4}};
+    for (int i = 0; i < 123; ++i) {
+        bool out = false; for (const auto& s : skip) out |= i >= s.from && i < s.from + s.n;
+        if (!out && (*a)[i] != (*b)[i]) return false;
+    }
+    return true;
+}
+// Whether a player's melee prompts are on: their controller's own answer (melee-prompts-on? is player+0x3108 ->vf[358](0,
+// true), its code read in 881646d6). The clone's is "no" while she is not in a move: nobody presses anything for her here.
+namespace {
+constexpr size_t kPromptsSlot = 0x358;
+std::atomic<uintptr_t> g_promptsAt{0}, g_promptsWas{0}, g_promptsHer{0};
+std::atomic<unsigned long long> g_promptsHide{0}, g_promptsFree{0};
+struct PromptsAsker { std::atomic<uintptr_t> from{0}; std::atomic<uint32_t> n{0}, on{0}; } g_promptsAskers[8];
+uint64_t HookedPromptsOn(uintptr_t ctl, uintptr_t a, uintptr_t b, uintptr_t c) {
+    ++g_inside;
+    const uintptr_t from = reinterpret_cast<uintptr_t>(COOP_RETURN_ADDRESS());
+    uint64_t r = reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(g_promptsWas.load())(ctl, a, b, c);
+    if (ctl && ctl == g_promptsHer.load()) {
+        for (auto& k : g_promptsAskers) {
+            uintptr_t z = 0;
+            if (k.from.load() == from || k.from.compare_exchange_strong(z, from) || z == from) { ++k.n; if (r & 0xFF) ++k.on; break; }
+        }
+        const auto now = GetTickCount64();
+        if (now < g_promptsHide.load() && now >= g_promptsFree.load()) r &= ~uint64_t(0xFF);
+    }
+    --g_inside;
+    return r;
+}
+}
+void ClonePromptsFree(unsigned ms) { g_promptsFree = GetTickCount64() + ms; }
+void HideClonePrompts(uintptr_t clone, bool hide) {
+    static bool tried = false;
+    const auto image = MainModule();
+    const auto inImage = [&](uintptr_t at) { return at >= image.base && at + 8 <= image.base + image.size; };
+    const uintptr_t ctl = Read<uintptr_t>(clone + 0x3108).value_or(0);
+    if (!std::exchange(tried, true)) {
+        const uintptr_t native = NativeByName("melee-prompts-on?");
+        const auto code = native ? Read<std::array<uint8_t, 75>>(native) : std::nullopt;
+        static const uint8_t field[] = {0x48, 0x8B, 0x88, 0x08, 0x31, 0x00, 0x00}, call[] = {0xFF, 0x90, 0x58, 0x03, 0x00, 0x00};
+        const bool known = code && std::search(code->begin(), code->end(), std::begin(field), std::end(field)) != code->end() && std::search(code->begin(), code->end(), std::begin(call), std::end(call)) != code->end();
+        const uintptr_t vt = ctl ? Read<uintptr_t>(ctl).value_or(0) : 0;
+        const uintptr_t was = known && inImage(vt + kPromptsSlot) ? Read<uintptr_t>(vt + kPromptsSlot).value_or(0) : 0;
+        if (was >= image.text && was < image.text + image.textSize) {
+            const uintptr_t mine = reinterpret_cast<uintptr_t>(&HookedPromptsOn);
+            g_promptsWas = was;
+            if (WriteCodeSafely(reinterpret_cast<void*>(vt + kPromptsSlot), &mine, 8)) g_promptsAt = vt + kPromptsSlot;
+        }
+        Log("cloneprompts: %s (code %d, +0x%llx)", g_promptsAt ? "her controller's answer is ours" : "not the known code, left alone", known ? 1 : 0, (unsigned long long)(was ? was - image.base : 0));
+    }
+    if (!g_promptsAt) return;
+    g_promptsHer = ctl;
+    g_promptsHide = hide ? GetTickCount64() + 300 : 0;
+    static std::set<uintptr_t> done; static unsigned long long next = 0; static int rows = 0;
+    if (const auto now = GetTickCount64(); now >= next && rows < 40) {   // who asks: the code that draws them is among these
+        next = now + 5000;
+        for (auto& k : g_promptsAskers) if (const uintptr_t from = k.from.load(); from && k.n) {
+            ++rows; Log("cloneprompts: asked from +0x%llx %u times, on %u of them", (unsigned long long)(from - image.base), k.n.exchange(0), k.on.exchange(0));
+            if (done.size() < 4) LogCodeAt("prompts-asker", from, 3072, done);
+        }
+    }
+}
+// The byte one of the two switches sets: lea rcx,[rip+d] at +0E of its native.
+uintptr_t PromptSwitch(const char* native) {
+    const uintptr_t at = NativeByName(native);
+    const auto op = at ? Read<std::array<uint8_t, 3>>(at + 0xE) : std::nullopt; const auto d = at ? Read<int32_t>(at + 0x11) : std::nullopt;
+    if (!op || !d || (*op)[0] != 0x48 || (*op)[1] != 0x8D || (*op)[2] != 0x0D) return 0;
+    const uintptr_t to = at + 0x15 + *d; const auto image = MainModule();
+    return to >= image.base && to < image.base + image.size ? to : 0;
 }
 // Who writes her place: armed for a moment when none of our ways of writing it held (core/glide.h PlaceProbe). Mod thread.
-namespace { unsigned long long g_placeWatchUntil = 0; }
-void PlaceWatchStart(uintptr_t place) {
+namespace { unsigned long long g_placeWatchUntil = 0; bool g_placeWatchCode = true; }
+void PlaceWatchStart(uintptr_t place, uintptr_t second, bool code) {
     if (HwWatchArmed() || g_placeWatchUntil) return;
-    HwWatchSlot s; s.addr = place; s.len = 8; s.writeOnly = true; s.name = "her place"; s.stack = true;
-    std::string err;
-    if (HwWatchArm({s}, err)) { g_placeWatchUntil = GetTickCount64() + 600; Log("placewatch: on for 600 ms"); }
+    HwWatchSlot s; s.addr = place; s.len = 8; s.writeOnly = true; s.name = second ? "the first" : "her place"; s.stack = true; g_placeWatchCode = code;
+    std::string err; std::vector<HwWatchSlot> all{s}; if (second) { s.addr = second; s.name = "the second"; all.push_back(s); }
+    if (HwWatchArm(all, err)) { g_placeWatchUntil = GetTickCount64() + 600; Log("placewatch: on for 600 ms"); }
     else Log("placewatch: not armed: %s", err.c_str());
 }
 void PlaceWatchTick() {
@@ -2942,12 +3118,88 @@ void PlaceWatchTick() {
     g_placeWatchUntil = 0;
     const auto hits = HwWatchStacks();
     for (const auto& l : HwWatchReport()) Log("placewatch: %s", l.c_str());
-    std::set<uintptr_t> done; int left = 12;
+    std::set<uintptr_t> done; int left = g_placeWatchCode ? 12 : 0;
     for (const auto& h : hits) {
-        std::string calls; for (auto c : h.callers) if (c) calls += Place(c);
-        Log("placewatch: written at%s callers:%s", Place(h.at).c_str(), calls.c_str());
+        std::string calls; for (auto c : h.callers) if (c) calls += CodePlace(c);
+        Log("placewatch: written at%s callers:%s", CodePlace(h.at).c_str(), calls.c_str());
         for (const uintptr_t at : {h.at, h.callers[0], h.callers[1]}) if (at && left > 0) { const size_t n = done.size(); LogCodeAt("placewatch", at, 4096, done); left -= done.size() != n; }
     }
+}
+// The game starts a scene's animation on a character with the event 'play-animation' (log d92a1464: event +0 its id, +28h a
+// pointer to a block, +34h the type of that argument, 17h; block +0 the animation's name, +F0h the spot it is tied to). When the
+// story's Dina gets one while armed, her own handler runs first and then the clone is sent the same block by the game's own
+// send function, at once, because the block lives on the sender's stack. Sent from nobody, and without the script's name.
+namespace {
+constexpr size_t kEventSlot = 0xF0;
+std::atomic<uintptr_t> g_relayAt{0}, g_relayWas{0}, g_relayNode{0};   // the clone's handle: the game moves characters in memory
+std::atomic<uint32_t> g_relayDina{0}, g_relayClone{0};   // ids
+std::atomic<unsigned long long> g_relayUntil{0};
+std::atomic<uintptr_t> g_relaySend{0};
+std::atomic<int> g_relaySent{0}; std::atomic<bool> g_relayBroke{false};
+struct EventArg { uint64_t v; uint32_t pad, type; };
+int SendPlayAnimation(uintptr_t fn, uintptr_t to, uint64_t id, uintptr_t block) {
+    __try {
+        alignas(16) uint8_t out[32] = {};
+        alignas(16) uint64_t from[2] = {0, 0}, dest[2] = {*reinterpret_cast<uint64_t*>(to + 128), *reinterpret_cast<uint32_t*>(to + 148)};
+        EventArg a1{block, 0, 0x17}, a2{}, a3{}, a4{};
+        reinterpret_cast<void (*)(void*, void*, uint64_t, void*, void*, void*, void*, void*)>(fn)(out, from, id, dest, &a1, &a2, &a3, &a4);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+void RelayAnimation(uintptr_t ev) {
+    constexpr uint64_t id = 0x55359E1822896248ull;   // FNV-1a "play-animation"
+    if (Read<uint64_t>(ev).value_or(0) != id) return;
+    const uintptr_t node = g_relayNode.load(), at = node ? Read<uintptr_t>(node + 8).value_or(0) : 0;
+    const uintptr_t clone = at && Read<uint32_t>(at + 148).value_or(0) == g_relayClone.load() ? at : 0, block = Read<uintptr_t>(ev + 0x28).value_or(0);
+    const uint32_t type = Read<uint32_t>(ev + 0x34).value_or(0);
+    const uint64_t anim = block ? Read<uint64_t>(block).value_or(0) : 0;
+    if (!clone || type != 0x17 || !anim || g_relayBroke.load()) { Log("scenehelp: an animation of hers was not given to the clone (type %x, %016llx)", type, (unsigned long long)anim); return; }
+    // +90h names the state script the animation belongs to (log feac64d3: ss-wat-freeway-checkpoint-boost-1). With it the clone
+    // would be one more actor of that script, and after the help the story did not go on. Hers is a copy without that name.
+    alignas(16) uint8_t own[0x180];
+    const bool copied = SafeRead(block, own, sizeof own);
+    uint64_t script = 0; if (copied) { std::memcpy(&script, own + 0x90, 8); std::memset(own + 0x90, 0, 8); }
+    SetPlayerOverride(clone);
+    const int ok = g_relaySend && copied ? SendPlayAnimation(g_relaySend, clone, id, reinterpret_cast<uintptr_t>(own)) : 0;
+    SetPlayerOverride(0);
+    if (ok) ++g_relaySent; else g_relayBroke = true;
+    static int rows = 0;
+    Log("scenehelp: %016llx given to the clone too, without its script %016llx: %s", (unsigned long long)anim, (unsigned long long)script, ok ? "sent" : "FAULT");
+    if (rows++ < 4) {
+        std::string hex; char b[24];
+        for (int i = 0; i < 44; ++i) { snprintf(b, sizeof b, " %llx", (unsigned long long)Read<uint64_t>(block + i * 8).value_or(0)); hex += b; }
+        Log("scenehelp: block:%s", hex.c_str());
+    }
+}
+uint64_t HookedDinaEvent(uintptr_t self, uintptr_t ev, uint64_t c, uint64_t d) {
+    ++g_inside;
+    const uint64_t r = reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uint64_t, uint64_t)>(g_relayWas.load())(self, ev, c, d);
+    if (self && GetTickCount64() < g_relayUntil.load() && Read<uint32_t>(self + 148).value_or(0) == g_relayDina.load()) RelayAnimation(ev);
+    --g_inside;
+    return r;
+}
+}
+void SceneRelayArm(uintptr_t dina, uintptr_t clone, uintptr_t send) {
+    g_relaySend = send;
+    static bool tried = false;
+    if (dina && !std::exchange(tried, true)) {
+        const auto image = MainModule();
+        const uintptr_t at = Read<uintptr_t>(dina).value_or(0) + kEventSlot;
+        const uintptr_t was = at >= image.base && at + 8 <= image.base + image.size ? Read<uintptr_t>(at).value_or(0) : 0;
+        if (was >= image.text && was < image.text + image.textSize) {
+            const uintptr_t mine = reinterpret_cast<uintptr_t>(&HookedDinaEvent);
+            g_relayWas = was;
+            if (WriteCodeSafely(reinterpret_cast<void*>(at), &mine, 8)) g_relayAt = at;
+        }
+        Log("scenehelp: %s (+0x%llx)", g_relayAt ? "her animations are heard" : "not the known shape, left alone", (unsigned long long)(was ? was - image.base : 0));
+    }
+    const auto id = [](uintptr_t p) { return p ? Read<uint32_t>(p + 148).value_or(0) : 0u; };
+    g_relayDina = id(dina); g_relayClone = id(clone); g_relayNode = clone ? Read<uintptr_t>(clone + 128).value_or(0) : 0; g_relayUntil = dina ? GetTickCount64() + 500 : 0;
+}
+int SceneRelayTake() {
+    static bool told = false;
+    if (g_relayBroke.load()) return std::exchange(told, true) ? 0 : -1;
+    return g_relaySent.exchange(0);
 }
 void SetExactShots(bool on) { g_exactShots = on; }
 ShotRayLog& OwnShotRays() { return g_ownShotRays; }
@@ -3046,6 +3298,85 @@ void SetPlayerOverride(uintptr_t player) {
     }
     __try { *reinterpret_cast<uint8_t*>(player + 0x32) = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}   // as GetPlayer() marks the one it hands out
     if (!g_playerOverride.Set(RunningFiber(), player)) Log("player override: no room, natives act on player 0");
+}
+void SetScriptAsker(uintptr_t fn) { g_scriptAsker = fn; }
+void ScriptForEnd() { g_forScript = nullptr; }
+void ScriptForLeave() { g_forLeave = true; }
+// Whose hand is tied to what she opens (core/reach.h TieFor). Both functions run in the game's own job threads.
+namespace {
+struct ArmCode { uintptr_t rva; uint8_t head[15]; size_t whole, field; uint8_t reads[7]; const char* name; };
+constexpr ArmCode kArmCode[2] = {   // how each begins, and where it reads whose body it is (log aef13b37)
+    {0xED3BD0, {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57}, 12, 0x76, {0x48, 0x8B, 0x81, 0x40, 0x02, 0x00, 0x00}, "the tied hand"},
+    {0x7B4FB0, {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20}, 15, 0x44, {0x48, 0x8B, 0xB1, 0x50, 0x02, 0x00, 0x00}, "the goals"}};
+using ArmFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+uint8_t* g_armOn[2]{}; std::atomic<uintptr_t> g_armAt[2]{};
+std::atomic<uintptr_t> g_tiePlayers{0}; std::atomic<size_t> g_tiePos{0}; std::atomic<uint64_t> g_tieThing{0}; std::atomic<bool> g_tieAlone{false}; std::atomic<unsigned long long> g_tieUntil{0};
+struct TieSeen { uintptr_t what = 0; uint32_t id = 0; int whose = 0, did = 0, arm = 0, joint = 0; float thing = 0, us = 0, her = 0; unsigned times = 0; }; TieSeen g_ties[16]; unsigned g_tieN = 0; std::mutex g_tieMu; std::atomic<unsigned> g_goalsOurs{0}, g_goalsLeft{0};
+bool TieRead(uintptr_t at, void* to, size_t n) { __try { std::memcpy(to, reinterpret_cast<const void*>(at), n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+bool TieWrite(uintptr_t at, const BodyHandle& h) { __try { *reinterpret_cast<uint64_t*>(at) = h.node; *reinterpret_cast<uint32_t*>(at + 8) = h.id; return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+bool TiePlace(const BodyHandle& h, float (&p)[3]) {
+    uintptr_t proc = 0; uint32_t id = 0; if (!h.node || !TieRead(h.node + 8, &proc, 8) || !proc || !TieRead(proc + 0x94, &id, 4) || id != h.id) return false;
+    return TieRead(proc + g_tiePos, p, sizeof p);
+}
+void LookAtTie(uintptr_t self) {
+    const uintptr_t players = g_tiePlayers; BodyHandle whose, what, us, her; if (!players || !TieRead(self + 0x240, &whose, 12) || !TieRead(self + 0x250, &what, 12) || !TieRead(players, &us, 12) || !TieRead(players + 16, &her, 12)) return;
+    const bool ours = whose.Is(us); if (!ours) return;
+    float thing[3], at[3], mine[3], hers[3]; std::memset(thing, 0, sizeof thing); const uint64_t t = g_tieThing; const uint32_t bits[2] = {static_cast<uint32_t>(t), static_cast<uint32_t>(t >> 32)}; std::memcpy(&thing[0], &bits[0], 4); std::memcpy(&thing[2], &bits[1], 4);
+    if (!TiePlace(what, at) || !TiePlace(us, mine)) return;
+    const auto away = [&](const float (&p)[3]) { return std::hypot(p[0] - at[0], p[2] - at[2]); }; const float fromThing = away(thing), fromUs = away(mine), fromHer = TiePlace(her, hers) ? away(hers) : 99.f;
+    const Tie tie = TieFor(ours, fromThing, fromUs, fromHer); if (tie != Tie::Leave) TieWrite(self + 0x240, tie == Tie::Hers ? her : BodyHandle{});   // for as long as that process lives: it lets go by itself
+    uint32_t id = 0; TieRead(self + 0x94, &id, 4); std::lock_guard lk(g_tieMu); unsigned i = 0; while (i < g_tieN && !(g_ties[i].what == self && g_ties[i].id == id && g_ties[i].whose == ours)) ++i;
+    if (i == g_tieN) { if (i == std::size(g_ties)) return; ++g_tieN; auto& s = g_ties[i]; s = {self, id, ours, static_cast<int>(tie), 0, 0, fromThing, fromUs, fromHer, 0}; TieRead(self + 0x260, &s.arm, 4); TieRead(self + 0x264, &s.joint, 4); }
+    ++g_ties[i].times;
+}
+uintptr_t HookedTie(uintptr_t self, uintptr_t b, uintptr_t c, uintptr_t d) {
+    if (GetTickCount64() < g_tieUntil.load(std::memory_order_relaxed)) LookAtTie(self);
+    return reinterpret_cast<ArmFn>(g_armOn[0])(self, b, c, d);
+}
+uintptr_t HookedGoals(uintptr_t job, uintptr_t b, uintptr_t c, uintptr_t d) {
+    if (GetTickCount64() < g_tieUntil.load(std::memory_order_relaxed)) {
+        BodyHandle whose, us; if (TieRead(job + 0x250, &whose, 12) && TieRead(g_tiePlayers, &us, 12) && whose.Is(us)) { ++g_goalsOurs; if (g_tieAlone) { ++g_goalsLeft; return 0; } }   // as it does itself when that body is gone
+    }
+    return reinterpret_cast<ArmFn>(g_armOn[1])(job, b, c, d);
+}
+void InstallArmCode() {
+    const auto image = MainModule();
+    for (int i = 0; i < 2; ++i) {
+        const auto& k = kArmCode[i]; const uintptr_t at = image.base + k.rva; uint8_t head[15], reads[7];
+        const bool same = k.rva + 0x100 < image.size && TieRead(at, head, sizeof head) && TieRead(at + k.field, reads, sizeof reads) && !std::memcmp(head, k.head, k.whole) && !std::memcmp(reads, k.reads, sizeof reads);
+        uint8_t* t = same ? TrampolineSlot(at) : nullptr; if (!t) { Log("tie: %s: %s", k.name, same ? "no room" : "another code than expected, not used"); continue; }
+        uint8_t copy[32]; const uint8_t jump[6] = {0xFF, 0x25}; const uintptr_t back = at + k.whole; std::memcpy(copy, head, k.whole); std::memcpy(copy + k.whole, jump, 6); std::memcpy(copy + k.whole + 6, &back, 8);
+        std::memcpy(t, copy, k.whole + 14); FlushInstructionCache(GetCurrentProcess(), t, k.whole + 14); g_armOn[i] = t;
+        uint8_t to[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0}; const auto mine = reinterpret_cast<uintptr_t>(i ? &HookedGoals : &HookedTie); std::memcpy(to + 2, &mine, 8);
+        if (WriteCodeSafely(reinterpret_cast<void*>(at), to, sizeof to)) { g_armAt[i] = at; Log("tie: %s: seen", k.name); } else Log("tie: %s: could not be written", k.name);
+    }
+}
+} // namespace
+void HandTie(uintptr_t players, size_t pos, float x, float z, bool alone) {
+    static bool tried = false; if (!players) return;
+    uint32_t bits[2]; std::memcpy(&bits[0], &x, 4); std::memcpy(&bits[1], &z, 4); g_tiePlayers = players; g_tiePos = pos; g_tieThing = bits[0] | static_cast<uint64_t>(bits[1]) << 32; g_tieAlone = alone;
+    if (!std::exchange(tried, true)) InstallArmCode();
+    g_tieUntil = GetTickCount64() + 400;
+}
+std::vector<std::string> HandTieSaid() {
+    std::vector<std::string> v; char b[240]; static const char* const did[] = {"left as it is", "given to her", "given to nobody"}; std::lock_guard lk(g_tieMu);
+    for (unsigned i = 0; i < g_tieN; ++i) { const auto& s = g_ties[i]; snprintf(b, sizeof b, "a hand of %s (arm %d, joint %d), %.2f m from what she opens, %.2f from us, %.2f from her: %s, x%u", s.whose ? "OURS" : "hers", s.arm, s.joint, s.thing, s.us, s.her, did[s.did], s.times); v.push_back(b); }
+    g_tieN = 0; snprintf(b, sizeof b, "%zu hands; the goals: ours %u times, left out %u", v.size(), g_goalsOurs.exchange(0), g_goalsLeft.exchange(0)); v.push_back(b); return v;
+}
+void HandTieRemove() { g_tieUntil = 0; for (int i = 0; i < 2; ++i) if (const uintptr_t at = g_armAt[i].exchange(0)) WriteCodeSafely(reinterpret_cast<void*>(at), kArmCode[i].head, 12); }
+void ScriptFor(uintptr_t (*instance)(), uintptr_t (*clone)(), unsigned ms) {
+    g_forScript = nullptr;
+    for (auto& s : g_forSeen) { s.native = 0; s.times = 0; s.named = false; }
+    if (!g_forAnimate) for (const auto& e : NativeRegistry()) {
+        if (e.id == CombatFnv("animate_")) g_forAnimate = e.obj;
+        for (size_t i = 0; i < std::size(kPadNatives); ++i) if (e.id == CombatFnv(kPadNatives[i].name)) g_forPad[i] = e.obj;
+    }
+    g_forLeave = false;
+    g_forCalls = 0; g_forClone = clone; g_forUntil = GetTickCount64() + ms; g_forScript = instance;
+}
+unsigned ScriptForCalls(std::vector<ScriptCall>* list) {
+    if (list) for (auto& s : g_forSeen) if (const uintptr_t n = s.native.load()) list->push_back({n, s.times.load(), s.named.load()});
+    return g_forCalls.load();
 }
 void SetOwnPlayerSource(uintptr_t (*fn)()) { g_ownPlayerSource = fn; }
 void SetCloneFacing(bool on, float yaw, uint32_t rotOffset) { g_faceYaw = yaw; g_faceRotOff = rotOffset; g_faceOn = on; }
@@ -3374,6 +3705,101 @@ uint64_t HookedCamLocator(uint64_t out, uint64_t index) { return CamLocator(g_ca
 uint64_t HookedCamLocator2(uint64_t out, uint64_t index) { return CamLocator(g_cam2Tramp, kAskCam2, reinterpret_cast<uintptr_t>(_ReturnAddress()), out, index); }
 } // namespace
 
+// The camera of a blow (+0x804A60, called when a blow at somebody starts and on every update of it). It looks for the
+// place in the attacker's animation that belongs to it (+0xEDD010), and the clone has no camera and none of that: a
+// null read at +0xEDD0BF, twice in the game (2026-12-23 17:03:46 and 2026-12-25 13:05:44), only with an enemy in front
+// of her. The object of the blow was then left half made, and the game's own check stopped it 7 s later ("is being
+// destroyed when it didn't finish spawning", +0x133F9AA). Her blows need no camera: it is not worked out for her. And
+// where the animation is not known the game's own answer for "nothing there" is given, whoever asks.
+namespace {
+constexpr uint32_t kBlowCam = 0x804A60, kBlowPlace = 0xEDD010;   // read from this exe's own code; the bytes are checked
+uint8_t *g_blowCamTramp = nullptr, *g_blowPlaceTramp = nullptr;
+uint8_t g_blowCamSaved[15], g_blowPlaceSaved[19];
+uintptr_t g_blowCamTarget = 0, g_blowPlaceTarget = 0, g_blowLookup = 0;
+std::atomic<uint32_t> g_blowCamSkips{0}, g_blowPlaceNull{0};
+bool IsCloneHandle(uint64_t at) {
+    const auto node = Read<uint64_t>(at); const auto id = Read<uint32_t>(at + 8);
+    return node && *node && id && *id && *node == g_throwNode[1] && *id == g_throwPid[1];
+}
+void HookedBlowCam(uint64_t cam) {
+    if (cam && (IsCloneHandle(cam + 0x108) || IsCloneHandle(cam + 0x4A0))) { ++g_blowCamSkips; return; }
+    reinterpret_cast<void (*)(uint64_t)>(g_blowCamTramp)(cam);
+}
+uint64_t HookedBlowPlace(uint64_t self, float* out, uint64_t who, float weight) {
+    if (!reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(g_blowLookup)(self, who)) {
+        ++g_blowPlaceNull;
+        for (int i = 0; i < 8; ++i) out[i] = i == 7 ? 1.f : 0.f;   // no offset, no turn
+        return reinterpret_cast<uint64_t>(out);
+    }
+    return reinterpret_cast<uint64_t (*)(uint64_t, float*, uint64_t, float)>(g_blowPlaceTramp)(self, out, who, weight);
+}
+} // namespace
+bool BlowCameraHooksInstall() {
+    static bool tried = false; static bool ok = false;
+    if (tried) return ok;
+    tried = true;
+    const uintptr_t base = MainModule().base;
+    // mov rax,rsp; mov [rax+10h],rbx; mov [rax+18h],rsi; mov [rax+20h],rdi
+    static const uint8_t cam[15] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20};
+    // push rbx/rsi/rdi/r14; sub rsp,98h; vmovaps [rsp+70h],xmm7
+    static const uint8_t place[19] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0x98, 0, 0, 0, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x70};
+    // ... mov rdx,r8; mov rbx,rcx; vmovaps xmm7,xmm3; call the lookup
+    static const uint8_t ask[11] = {0x49, 0x8B, 0xD0, 0x48, 0x8B, 0xD9, 0xC5, 0xF8, 0x28, 0xFB, 0xE8};
+    if (const auto body = Read<std::array<uint8_t, 56>>(base + kBlowPlace); body && !std::memcmp(body->data() + 40, ask, sizeof ask)) {
+        int32_t rel; std::memcpy(&rel, body->data() + 51, 4);
+        g_blowLookup = base + kBlowPlace + 55 + rel;
+        if (InstallTrampoline(base + kBlowPlace, place, sizeof place, reinterpret_cast<void*>(&HookedBlowPlace), g_blowPlaceSaved, g_blowPlaceTramp)) g_blowPlaceTarget = base + kBlowPlace;
+    }
+    if (const auto head = Read<std::array<uint8_t, 15>>(base + kBlowCam); head && InstallTrampoline(base + kBlowCam, cam, sizeof cam, reinterpret_cast<void*>(&HookedBlowCam), g_blowCamSaved, g_blowCamTramp)) g_blowCamTarget = base + kBlowCam;
+    ok = g_blowCamTarget && g_blowPlaceTarget;
+    Log("blow camera hooks: update %s, place %s (lookup +0x%llx)", g_blowCamTarget ? "hooked" : "NOT hooked", g_blowPlaceTarget ? "hooked" : "NOT hooked", g_blowLookup ? (unsigned long long)(g_blowLookup - base) : 0ull);
+    return ok;
+}
+void BlowCameraCounts(uint32_t& skipped, uint32_t& null) { skipped = g_blowCamSkips; null = g_blowPlaceNull; }
+
+// How long a move of two bodies takes to blend in. Most moves say it as a number; some have a small script of the game
+// for it, run from one place only (+0xE2E58E) with seven things about the fight. On the clone one of them is nothing and the
+// script reads +0x80 of it (+0x135667B): the grab broke off there three times (friend's PC 2026-12-24 17:29:58, here
+// 2026-12-25 13:21:46), the move was left half made and the game stopped itself when it was taken away. When she is in
+// the move the script is not run and the number the move has anyway is given.
+namespace {
+constexpr uint32_t kBlendAsk = 0xE2E583, kBlendRun = 0x1355DE0;
+uintptr_t g_blendTarget = 0; uint8_t g_blendSaved[16];
+std::atomic<uint32_t> g_blendOwn{0};
+uint64_t HookedBlendAsk(uint64_t sp, uint64_t script, uint64_t, const uint64_t* args) {
+    const uint64_t out = sp + 0x38, her = g_cloneSid;
+    if (her && (args[2] == her || args[3] == her)) {
+        float whole, part; std::memcpy(&whole, &args[4], 4); std::memcpy(&part, &args[5], 4);   // args[5] = whole * the move's own number
+        const float own = whole > 0.001f ? std::max(part / whole, 0.f) : 0.f;
+        *reinterpret_cast<uint64_t*>(out) = 0; *reinterpret_cast<float*>(out) = own;
+        if (const uint32_t n = ++g_blendOwn; n <= 12) {
+            Log("blend: the move's own %.3f given for her (as %s; the script would get %llx %llx .. %.2f %.2f %llx)", own, args[2] == her ? "attacker" : "the other one", (unsigned long long)args[0], (unsigned long long)args[1], whole, part, (unsigned long long)args[6]);
+            if (n == 1) if (const auto code = Read<uint64_t>(script)) LogCode("blend-script", *code, 384);
+        }
+        return out;
+    }
+    return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint32_t, const uint64_t*)>(MainModule().base + kBlendRun)(out, script, 7, args);
+}
+} // namespace
+bool BlendHookInstall() {
+    static bool tried = false;
+    if (tried) return g_blendTarget != 0;
+    tried = true;
+    const auto image = MainModule(); const uintptr_t at = image.base + kBlendAsk;
+    // mov r8d,7; lea rcx,[rsp+38h]; call the script
+    static const uint8_t expect[12] = {0x41, 0xB8, 7, 0, 0, 0, 0x48, 0x8D, 0x4C, 0x24, 0x38, 0xE8};
+    const auto code = Read<std::array<uint8_t, 16>>(at); int32_t rel = 0;
+    if (code) std::memcpy(&rel, code->data() + 12, 4);
+    if (!code || std::memcmp(code->data(), expect, sizeof expect) || at + 16 + rel != image.base + kBlendRun) { Log("blend hook: not the known code, no moves of two bodies"); return false; }
+    // nop; mov rcx,rsp; mov rax,hook; call rax
+    uint8_t now[16] = {0x90, 0x48, 0x89, 0xE1, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0};
+    const auto h = reinterpret_cast<uint64_t>(&HookedBlendAsk); std::memcpy(now + 6, &h, 8);
+    std::memcpy(g_blendSaved, code->data(), 16);
+    if (WriteCodeSafely(reinterpret_cast<void*>(at), now, 16)) g_blendTarget = at;
+    Log("blend hook: %s", g_blendTarget ? "hooked" : "could not write");
+    return g_blendTarget != 0;
+}
+
 bool CamLocatorHookInstall(uintptr_t target) {
     if (g_cam1Target) return true;
     // mov [rsp+8],rbx; push rdi; sub rsp,30h; mov rbx,rcx
@@ -3391,11 +3817,12 @@ bool CamLocatorHookInstall(uintptr_t target) {
 }
 void SetCloneCameraLocator(bool on, const float loc[8]) { for (int i = 0; i < 8; ++i) g_cam1Loc[i] = loc[i]; g_cam1On = on; }
 uint32_t CloneCameraAnswers() { return g_cam1Answers.load(); }
-bool OwnCameraRotation(float (&q)[4]) {
+bool OwnCameraRotation(float (&q)[4], Vec3* at) {
     if (!g_cam1Target) return false;
     alignas(32) float o[64]{};
     __try { reinterpret_cast<CamLocFn>(g_cam1Tramp)(reinterpret_cast<uint64_t>(o), 0); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     for (int i = 0; i < 4; ++i) q[i] = o[4 + i];
+    if (at) *at = {o[0], o[1], o[2]};
     return true;
 }
 
@@ -3423,10 +3850,19 @@ bool SpawnInitHookInstall(uintptr_t target) {
 void SetDinaSpawnOverride(bool on) { if (on) g_dinaSpawn.Set(RunningFiber(), true); else g_dinaSpawn.Clear(RunningFiber()); }
 
 void FiberHookRemove() {
+    g_frameTask = nullptr;
+    AnimCopyRemove();
+    HandTieRemove();
+    GlassRemove();
+    if (const uintptr_t at = g_relayAt.exchange(0)) { const uintptr_t was = g_relayWas; WriteCodeSafely(reinterpret_cast<void*>(at), &was, 8); }
+    if (const uintptr_t at = g_promptsAt.exchange(0)) { const uintptr_t was = g_promptsWas; WriteCodeSafely(reinterpret_cast<void*>(at), &was, 8); }
     RemoveThrowStep();
     RemoveThrowCompare();
     RemoveThrowEmit();
     if (g_spawnInitTarget) { RemoveTrampoline(g_spawnInitTarget, g_spawnInitSaved, sizeof(g_spawnInitSaved)); g_spawnInitTarget = 0; }
+    if (g_blendTarget) { WriteCodeSafely(reinterpret_cast<void*>(g_blendTarget), g_blendSaved, 16); g_blendTarget = 0; }
+    if (g_blowCamTarget) { RemoveTrampoline(g_blowCamTarget, g_blowCamSaved, sizeof(g_blowCamSaved)); g_blowCamTarget = 0; }
+    if (g_blowPlaceTarget) { RemoveTrampoline(g_blowPlaceTarget, g_blowPlaceSaved, sizeof(g_blowPlaceSaved)); g_blowPlaceTarget = 0; }
     if (g_bumpInstalled) { RemoveTrampoline(g_bumpTarget, g_bumpSaved, sizeof(g_bumpSaved)); g_bumpInstalled = false; Log("bump hook: removed"); }
     if (g_dlgInstalled) { RemoveTrampoline(g_dlgTarget, g_dlgSaved, sizeof(g_dlgSaved)); g_dlgInstalled = false; Log("dialog hook: removed"); }
     if (g_factsInstalled) { RemoveTrampoline(g_factsTarget, g_factsSaved, sizeof(g_factsSaved)); g_factsInstalled = false; Log("dialog facts hook: removed"); }
@@ -3500,6 +3936,7 @@ void FiberLogStats() {
         g_siteMaxRoom[0].load() >> 10, g_siteMaxRoom[1].load() >> 10, g_siteMaxRoom[2].load() >> 10, kHeavyHeadroom >> 10);
 }
 
+bool RunsOnGameFiber() { return OnGameFiber(); }
 void RunOnGameFiber(std::function<void()> fn, bool heavy) {
     std::lock_guard lk(g_mu);
     g_queue.push_back({std::move(fn), heavy, heavy ? 1 : 0});

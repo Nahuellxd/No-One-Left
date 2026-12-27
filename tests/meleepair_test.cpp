@@ -51,26 +51,50 @@ int main() {
     }
     {   // never over another move of two bodies, nor moving who is in one; the game going on by itself counts
         const uint64_t ko = CombatFnv("ellie-2h-blunt-right-ko-finisher-2"), sync = CombatFnv("ellie-2h-blunt-right-ko-finisher-2-sync");
-        MeleePair p; assert(p.Next(1000, in(ko, 1, .1f)) == Do::Pair); p.Started(1000, 9, ko);
-        auto i = in(sync, 2, 3.f); i.inMelee = i.taken = true; i.doing = ko; Do last{};
-        for (uint64_t t = 1700; t < 2400; t += 50) assert(p.Next(t, i) == Do::Wait);
-        assert(p.Next(2500, i) == Do::Drop);
-        i.seq = 3; assert(p.Next(2600, i) == Do::Wait); i.doing = sync; assert(p.Next(2650, i) == Do::Already);
-        // Gone from the move at once (as at 17:29:58.645): not started again on its heels, nor while the victim is in it.
-        MeleePair q; q.Next(1000, in(ko, 1, .1f)); q.Started(1000, 9, ko);
-        i = in(sync, 2, .1f); assert(q.Next(1200, i) == Do::Wait); i.taken = true; assert(q.Next(1350, i) == Do::Wait);
-        i.taken = false; assert(q.Next(1400, i) == Do::Pair);
-        (void)last;
+        // A finisher (v8.4, 13:41:59): the first half alone, its victim brought meanwhile, the end over it with the victim.
+        assert(meleehits::Begins(ko) && !meleehits::Ends(ko) && meleehits::Ends(sync) && !meleehits::Begins(sync) && sync == 0xf96515d3065f6d03ull);
+        MeleePair p; assert(p.Next(1000, in(ko, 1, 1.f)) == Do::Place && p.Next(1030, in(ko, 1, .1f)) == Do::Wait && p.Next(1050, in(ko, 1, .1f)) == Do::Pair); p.Started(1050, 9, ko); assert(p.Paired());
+        auto i = in(sync, 2, .3f); i.inMelee = true; i.doing = ko; assert(p.Next(1700, i) == Do::Pair);
+        p.Reset(); i.seq = 3; i.apart = 3.f; assert(p.Next(1800, i) == Do::Place); i.apart = .1f; assert(p.Next(1850, i) == Do::Pair);
+        i.seq = 4; i.apart = 3.f; i.taken = true; assert(p.Next(1900, i) == Do::Drop);   // in a move already: not moved
+        i.seq = 5; i.doing = sync; assert(p.Next(2000, i) == Do::Already);
+        MeleePair q; i = in(sync, 1, .1f); i.taken = true; assert(q.Next(1000, i) == Do::Wait && q.Next(1500, i) == Do::Drop);   // in somebody else's
+        i = in(sync, 2, .1f); i.here = false; assert(q.Next(1550, i) == Do::Drop);
+        i = in(ko, 3, .1f); i.reach = 2.5f; assert(q.Next(2000, i) == Do::Wait && q.Next(2300, i) == Do::Pair);
+        i.seq = 4; i.ours = true; i.reach = 1.f; assert(q.Next(2400, i) == Do::Solo);   // ours to fight: she swings, nothing more
+        // Any other move of two bodies still waits for the end of the one before.
+        MeleePair g; i = in(grab, 1, .1f); i.inMelee = true; i.doing = swing; assert(g.Next(1000, i) == Do::Wait && g.Next(1800, i) == Do::Drop);
     }
-    {   // a combo: the first swing with its victim, the next ones by name, the same one twice too
-        MeleePair p; const uint64_t two = CombatFnv("ellie-2h-blunt-attack-2"), hit = CombatFnv("ellie-2h-blunt-attack-hit-1");
+    {   // a combo (v8.5, 14:01:15): her swing is left to touch; then the game goes on by itself
+        MeleePair p; const uint64_t two = CombatFnv("ellie-2h-blunt-attack-2"), hit = CombatFnv("ellie-2h-blunt-attack-hit-1"), hit2 = CombatFnv("ellie-2h-blunt-attack-hit-2");
+        assert(meleehits::Lands(hit) && !meleehits::Lands(swing) && MeleeTransfer(0xa6a073d940211cbcull) && !MeleeTransfer(intro) && MeleeApproach(0xa6a073d940211cbcull));
         assert(p.Next(1000, in(swing, 1, .1f)) == Do::Pair); p.Started(1000, 9, swing);
-        auto i = in(hit, 2, .1f); i.inMelee = true; i.doing = swing; assert(p.Next(1200, i) == Do::Solo);
-        i = in(two, 3, .1f); i.inMelee = true; i.doing = two; assert(p.Next(1400, i) == Do::Already);
-        i.seq = 4; assert(p.Next(1700, i) == Do::Solo);
-        i = in(two, 5, 3.f); i.taken = true; assert(p.Next(4000, i) == Do::Solo);
-        for (const char* n : {"player-dodge-back-rt-a-open-relax", "player-dodge-left-lt-a-open-combat"}) assert(p.Next(5000, in(CombatFnv(n), 6, .1f)) == Do::Solo);
+        auto i = in(hit, 2, .1f); i.inMelee = true; i.doing = swing;
+        for (uint64_t t = 1200; t < 1400; t += 50) assert(p.Next(t, i) == Do::Wait);
+        { MeleePair b = p; auto l = i; l.landed = true; assert(b.Next(1400, l) == Do::Already); b.Started(1400, 9, hit); assert(b.Paired());
+          l = in(two, 3, .7f); l.inMelee = l.taken = true; l.doing = hit; assert(b.Next(1900, l) == Do::Pair); }     // the next swing has its victim too
+        { MeleePair b = p; auto l = i; l.doing = hit; assert(b.Next(1400, l) == Do::Already); }
+        { MeleePair b = p; auto l = i; l.ours = true; assert(b.Next(1400, l) == Do::Wait && b.Next(1450, l) == Do::Solo); }
+        // It did not touch: the move is started for her, and the next swing the other way; missed again: back.
+        assert(p.Next(1420, i) == Do::Pair); p.Started(1420, 9, hit);
+        i = in(two, 3, .7f); i.inMelee = true; i.doing = hit; assert(p.Next(2000, i) == Do::Solo);
+        i = in(hit2, 4, .1f); i.inMelee = true; i.doing = two; assert(p.Next(2200, i) == Do::Wait && p.Next(2420, i) == Do::Pair); p.Started(2420, 9, hit2);
+        i = in(swing, 5, .1f); i.inMelee = true; i.doing = hit2; assert(p.Next(3000, i) == Do::Pair);
+        i.seq = 6; i.apart = 3.f; assert(p.Next(3400, i) == Do::Solo);                                    // out of reach
+        i = in(0x5d3db3a5a0b3f4efull, 7, 3.f); i.inMelee = i.taken = true; assert(p.Next(3500, i) == Do::Wait && p.Next(3800, i) == Do::Drop);
+        assert(p.Next(3900, in(0xa6a073d940211cbcull, 8, .1f)) == Do::Pair && p.Next(3950, in(0xa6a073d940211cbcull, 9, 2.f)) == Do::Solo);
+        for (const char* n : {"player-dodge-back-rt-a-open-relax", "player-dodge-left-lt-a-open-combat"}) assert(p.Next(5000, in(CombatFnv(n), 10, .1f)) == Do::Solo);
         assert(MeleeDodge(0x2cdd0fcb27b4799full) && !MeleeDodge(swing));
+    }
+    {   // the first swing from afar goes alone, and the ones after it with their victim once she is near (v8.8, 15:01:59)
+        MeleePair p; auto i = in(swing, 1, .0f); i.gap = 1.75f; assert(p.Next(1000, i) == Do::Solo);
+        const uint64_t hit = CombatFnv("ellie-2h-blunt-attack-hit-1"), two = CombatFnv("ellie-2h-blunt-attack-2");
+        auto h = in(hit, 2, .0f); h.inMelee = true; h.doing = swing; h.gap = 1.f;
+        { MeleePair b = p; auto l = h; l.landed = true; assert(b.Next(1300, l) == Do::Already); b.Started(1300, 9, hit);
+          l = in(two, 3, .3f); l.inMelee = l.taken = true; l.doing = hit; l.gap = .8f; assert(b.Next(1900, l) == Do::Pair);
+          l.seq = 4; l.gap = 1.4f; assert(b.Next(2500, l) == Do::Solo); }
+        assert(p.Next(1230, h) == Do::Wait && p.Next(1460, h) == Do::Pair); p.Started(1460, 9, hit);   // alone it missed: the next with it
+        i = in(two, 3, .3f); i.inMelee = true; i.doing = hit; i.gap = .8f; assert(p.Next(2000, i) == Do::Pair);
     }
     {   // who she is at: through the grab and the hold, until she is done
         MeleePair p; p.Started(1000, 9, grab); assert(p.Busy(9) && !p.Busy(8) && !p.Busy(0) && p.Paired());

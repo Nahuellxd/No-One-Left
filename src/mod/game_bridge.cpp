@@ -7,6 +7,9 @@
 #include "mod/fiber_hook.h"
 #include "mod/sigscan.h"
 #include "mod/build_map_687DF976.h"
+#include "mod/anim_copy.h"
+#include "core/downed.h"
+#include "mod/glass.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
@@ -193,7 +196,7 @@ bool GameBridge::Init(const Ini& ini) {
         if (ini.getBool("engine", "demeanor_hooks", true)) DemeanorHooksInstall(BuildRva(0x1D4A120), BuildRva(0x1D51060));
         // Second-player safety, installed at start: a reload with player 1 alive left the camera
         // assist running for it and the game crashed (07:44).
-        if (ini.getBool("engine", "second_player_hooks", true)) { UserIdHookInstall(BuildRva(0x133EC60)); CamAssistHookInstall(BuildRva(0x8215E0)); CamPickHookInstall(BuildRva(0xC5A3B0)); LevelListenerHooksInstall(BuildRva(0x1A4D870), BuildRva(0x1A4E210)); EdgeLogoutHookInstall(BuildRva(0xA83F30), BuildRva(0x1C129D0)); LoadRequestHookInstall(BuildRva(0x1B6F4D0), &RemoveCloneForLoad); ActiveUpdateHookInstall(BuildRva(0xAD61E0)); CommandGroupHooksInstall(BuildRva(0x15B6C90), BuildRva(0x15B6D70)); PickupHookInstall(BuildRva(0x88FBF0)); CloneAimHooksInstall(BuildRva(0xC6E800), BuildRva(0xC6F020)); FireRayHookInstall(); g_updateBridge = this; SetAfterUpdate(&GameBridge::AfterUpdate); SetBeforeUpdate(&GameBridge::BeforeUpdate); SetOwnPlayerSource([]() -> uintptr_t { return g_updateBridge ? g_updateBridge->PlayerProcess(0) : 0; }); }
+        if (ini.getBool("engine", "second_player_hooks", true)) { BlowCameraHooksInstall(); BlendHookInstall(); UserIdHookInstall(BuildRva(0x133EC60)); CamAssistHookInstall(BuildRva(0x8215E0)); CamPickHookInstall(BuildRva(0xC5A3B0)); LevelListenerHooksInstall(BuildRva(0x1A4D870), BuildRva(0x1A4E210)); EdgeLogoutHookInstall(BuildRva(0xA83F30), BuildRva(0x1C129D0)); LoadRequestHookInstall(BuildRva(0x1B6F4D0), &RemoveCloneForLoad); ActiveUpdateHookInstall(BuildRva(0xAD61E0)); CommandGroupHooksInstall(BuildRva(0x15B6C90), BuildRva(0x15B6D70)); PickupHookInstall(BuildRva(0x88FBF0)); CloneAimHooksInstall(BuildRva(0xC6E800), BuildRva(0xC6F020)); FireRayHookInstall(); g_updateBridge = this; SetAfterUpdate(&GameBridge::AfterUpdate); SetBeforeUpdate(&GameBridge::BeforeUpdate); SetFrameTask(&GameBridge::HidePrompts); SetOwnPlayerSource([]() -> uintptr_t { return g_updateBridge ? g_updateBridge->PlayerProcess(0) : 0; }); }
         // Friendly fire and the clone's hits (core/combat.h): every attack judged by its two ends.
         static GameBridge* self = nullptr;
         self = this;
@@ -279,6 +282,7 @@ std::optional<PlayerState> GameBridge::ReadLocalPlayer(uint32_t tick) {
     if (auto mz = Read<float>(p + 19632 + 0xD8)) s.moveZ = *mz;
     s.aimYaw = aimYaw_; s.aimPitch = aimPitch_;
     s.gesture = ownGesture_.load();
+    if (s.gesture && s.gesture == ownReach_) s.gesture = 0;   // it goes as an event of its own (core/reach.h)
     s.weapon = ownWeapon_.load();
     s.throws = PlayerThrows(0);
     if (ownHealing_) s.flags |= kHealing;
@@ -316,6 +320,7 @@ std::optional<PlayerState> GameBridge::ReadLocalPlayer(uint32_t tick) {
         if (GetTickCount64() - releaseAt_ < 500) s.releaseView = ownRelease_;
         if (ownCombat_.flags & (kCombatAim | kCombatAimThrow | kCombatReleaseCue | kCombatQuickThrow)) s.throwFrom = ownThrowFrom_;
     }
+    if (s.state == kStateDoor) s.door = ownNear_;
     s.shotRays = OwnShotRays().Wire(GetTickCount64());
     s.throwLanding = OwnThrowLanding(1000);
     s.shotTarget = shotTarget_;
@@ -1678,7 +1683,10 @@ int SafeSetObjectVisible(uintptr_t obj, bool visible) {
     __try {
         uintptr_t dc = reinterpret_cast<DrawCtlFn>(BuildRva(0x1AFD810))(obj);
         if (!dc) return 0;
-        reinterpret_cast<MeshVisFn>(BuildRva(visible ? 0x1484610 : 0x147ECD0))(dc, 0xFFFFFFFFull, 0);
+        // Show takes a fourth argument, the meshes to show, as SafeShowMeshes says: without it whatever r9 held decided, and
+        // the story's Dina came back from the swap without chest and arms (user, logs a9ca41b7 and d92a1464).
+        if (visible) reinterpret_cast<void (*)(uintptr_t, uint64_t, uint64_t, uint64_t)>(BuildRva(0x1484610))(dc, 0xFFFFFFFFull, 0, 0xFFFFFFFFull);
+        else reinterpret_cast<MeshVisFn>(BuildRva(0x147ECD0))(dc, 0xFFFFFFFFull, 0);
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
@@ -1729,12 +1737,33 @@ namespace {
 // Hide the real Dina's attachables by owner. The objects store no owner handle (attachowners, 2026-11-02), but each
 // sits on its owner: cloth exactly on the character, held gear and the mask within about 1.3 m. An object belongs to
 // the nearest of Dina, the player and the clone; ambiguous ones stay as they are, so the player's own cloth is safe.
+int SafeMeshCounts(uintptr_t proc, int* total, int* visible, uintptr_t* arrOut, std::string* bits);
+int SafeApplyMeshMask(uintptr_t proc, uint32_t mask, int total);
+// Which of a thing's meshes are seen now (bit i = mesh i), and how many it has; nothing when none is.
+uint32_t SeenMeshes(uintptr_t proc, int* total) {
+    int t = 0, v = 0; uintptr_t arr = 0; uint32_t mask = 0; *total = 0;
+    if (SafeMeshCounts(proc, &t, &v, &arr, nullptr) != 1 || !arr) return 0;
+    *total = t;
+    for (int i = 0; i < t && i < 32; ++i) if (Read<uint8_t>(arr + 912ull * i + 900).value_or(0)) mask |= 1u << i;
+    return mask;
+}
 struct OwnerHide {
     Vec3 pos[3]; bool has[3];       // 0 Dina, 1 player, 2 clone
     std::unordered_map<uint32_t, int>* cache;
     int seen = 0, hid = 0, kept = 0, skipped = 0;
     std::string* names; uint64_t sig = 0;
+    std::unordered_map<uint32_t, uint32_t>* done = nullptr;   // ids of what was hidden, and which of its meshes were seen
+    const std::unordered_set<uintptr_t>* others = nullptr;   // cloth that the players' own lists name: never hers, however near they stand
 };
+struct GearShow { const std::unordered_map<uint32_t, uint32_t>* ids; int n = 0; };
+char GearShowVisitor(uintptr_t proc, uintptr_t ctx) {
+    auto* st = reinterpret_cast<GearShow*>(ctx);
+    if (const auto id = proc ? Read<uint32_t>(proc + 148) : std::nullopt; id) if (const auto had = st->ids->find(*id); had != st->ids->end() && had->second) {
+        int total = 0; SeenMeshes(proc, &total);
+        st->n += SafeApplyMeshMask(proc, had->second, total) > 0;
+    }
+    return 1;
+}
 char OwnerHideVisitor(uintptr_t proc, uintptr_t ctx) {
     auto* st = reinterpret_cast<OwnerHide*>(ctx);
     if (!proc) return 1;
@@ -1748,16 +1777,24 @@ char OwnerHideVisitor(uintptr_t proc, uintptr_t ctx) {
     for (int i = 1; i < 3; ++i) if (d[i] < d[nr]) nr = i;
     float second = 1e9f;
     for (int i = 0; i < 3; ++i) if (i != nr && d[i] < second) second = d[i];
+    if (st->others) {
+        if (st->others->count(proc)) { st->done->erase(*id); ++st->kept; return 1; }
+        // The clone stands where she stands: what is new could be of either, so it waits until they are apart.
+        if (st->has[2] && !st->done->count(*id) && d[0] >= 0.05f && Distance(st->pos[0], st->pos[2]) < 1.2f) { ++st->skipped; return 1; }
+    }
     int owner = -1;
-    if (d[nr] < 0.05f) owner = nr;                                   // cloth: exactly on its character
+    if (st->others && st->done->count(*id)) owner = 0;
+    else if (d[nr] < 0.05f) owner = nr;                                   // cloth: exactly on its character
     else if (d[nr] < 1.8f && second - d[nr] > 0.5f) owner = nr;    // clear
     auto c = st->cache->find(*id);
     if (owner >= 0) (*st->cache)[*id] = owner;
     else if (c != st->cache->end()) owner = c->second;                   // seen clearly before
     else if (d[nr] < 1.8f && nr == 0 && second - d[nr] > 0.2f) owner = 0;
     if (owner != 0) { if (owner > 0) ++st->kept; else if (d[nr] < 1.8f) ++st->skipped; return 1; }
+    int total = 0; const uint32_t seen = st->done ? SeenMeshes(proc, &total) : 0;
     if (SafeSetObjectVisible(proc, false) == 1) {
         ++st->hid;
+        if (st->done) { if (seen) (*st->done)[*id] = seen; else st->done->emplace(*id, 0u); }
         st->sig = st->sig * 1099511628211ull + *id;
         if (st->names && st->names->size() < 300) *st->names += " " + ProcessName(proc) + "@" + std::to_string(int(d[0] * 100) / 100.0f).substr(0, 4);
     }
@@ -2157,15 +2194,76 @@ int SafeBuildSpawnInfo(uint8_t* dst) {
 
 // A load is starting (load request hook): remove the clone now, before the load respawns player 0.
 // Clone mode spawns her again once our player has been back 5 s.
+static std::atomic<unsigned> g_loadRequests{0};
+static std::atomic<unsigned> g_loadMode{0};
+unsigned LoadRequests() { return g_loadRequests; }
+unsigned LoadMode() { return g_loadMode; }
+// The game removes a character with its lock held (+0x10) and "being removed" set (+0xC, bit 2), and runs its closing script
+// meanwhile. That script is a place where our own work gets its turn, and asking there for the same character to be removed waits for a
+// lock this very thread holds: the load never ended (log 776441e9, 10:33:49; user: "clavado ahi en la pantalla de carga").
+// 13414C0 in that log's code: test [r15+0Ch],4; or 4; call the character's own closing, all inside the lock.
+static bool BeingRemoved(uintptr_t process) { const auto f = process ? Read<uint8_t>(process + 0xC) : std::nullopt; return f && (*f & 4); }
+static uintptr_t CloneProcess(unsigned index = 1) {   // 0: our own player
+    const uintptr_t entry = BuildRva(0x411A510) + 16 * index; const auto node = Read<uintptr_t>(entry); const auto id = Read<uint32_t>(entry + 8);
+    const auto proc = node && *node && id && *id ? Read<uintptr_t>(*node + 8) : std::nullopt; return proc && *proc && Read<uint32_t>(*proc + 148) == id ? *proc : 0;
+}
+std::string GameBridge::LoadState() {
+    const uintptr_t her = CloneProcess(); char t[160];
+    snprintf(t, sizeof t, "the clone %s, our work in the game's scripts %s", !her ? "is gone" : BeingRemoved(her) ? "is STILL being removed" : "is there", combatQueued_ ? "waits" : "runs");
+    return t;
+}
+// 1 removed, 0 not possible, 2 the game is at it already.
+static int KillClone() {
+    if (BeingRemoved(CloneProcess())) return 2;
+    uint64_t k[8] = {Fnv1a("player-2")}, kr[4] = {};
+    return SafeNative(BuildRva(0xD4BB40), 1, k, kr) && kr[0] ? 1 : 0;   // kill-entity
+}
+// Loading a save from the pause menu (mode 4): our player is gone within 6 ms of the request, and the game's scripts, where our own
+// removal waits for its turn, come 95 ms later. Both times she was still there, the game's own removal of her after him went wrong:
+// it hung (776441e9, 10:33:49), and it closed on its own check "FixedSizeHeap::Free dataIn == pHeapBlock" (323b7a3d, 11:08:34).
+// Whenever she went first (modes 1 and 5) the load was fine. So here she goes inside the request, before the game hears of it.
+// The game's removal of one character, the one kill-entity ends in (0xD4F0F4), and what it checks before (0x13414EC).
+static const char* KillCloneNow() {
+    struct Fns { uintptr_t kill = 0, manager = 0; };
+    static const Fns f = [] {
+        const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
+        const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
+        return body ? Fns{call(body + 0x134), call(body + 0xE4)} : Fns{};
+    }();
+    const uintptr_t her = CloneProcess();
+    if (!her) return "there is no clone";
+    if (BeingRemoved(her)) return "the game is at it already";
+    if (!f.kill || !f.manager) return "NOT possible: the game's removal was not recognised";
+    if (!RunsOnGameFiber()) return "NOT possible: this is not one of the game's own threads";
+    __try {
+        const uintptr_t m = reinterpret_cast<uintptr_t (*)(uint32_t, uint32_t)>(f.manager)(0x13, 0);
+        // 13414EC: cmp byte [rax+40h],0; jne on: it is SET while a removal is allowed. v8.47 had it the wrong way round and did nothing.
+        if (!m || !*reinterpret_cast<const uint8_t*>(m + 0x40)) return "NOT possible: the game allows no removal now";
+        reinterpret_cast<void (*)(uintptr_t)>(f.kill)(her);
+    } __except (GetExceptionCode() == EXCEPTION_BREAKPOINT ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return "FAULTED"; }   // its own checks stay its own
+    return BeingRemoved(her) || !CloneProcess() ? "removed, before the game goes on" : "asked, but she is still there";
+}
 void RemoveCloneForLoad(unsigned mode) {
+    if (mode != 99) { ++g_loadRequests; g_loadMode = mode; }
     ReleaseClonePackages();
     Log("load request: mode %u, removing the clone in the script context", mode);   // 11-02: loads at 09:33 and 11:25 logged nothing; is the hook reached?
+    if (mode == 4) {
+        // Read only: what a player does when removed (its +0x1C0), and the way from there to the check that failed (log 323b7a3d).
+        static bool said = false; if (const uintptr_t her = CloneProcess(); her && !std::exchange(said, true)) {
+            const auto image = MainModule(); const auto table = Read<uintptr_t>(her); const auto closing = table ? Read<uintptr_t>(*table + 0x1C0) : std::nullopt;
+            for (const uintptr_t at : {closing.value_or(0), image.base + 0xB0E094, image.base + 0xB0F0BA, image.base + 0x4B5C3D}) {
+                DWORD64 owner = 0; const auto* f = at >= image.text && at < image.text + image.textSize ? RtlLookupFunctionEntry(at, &owner, nullptr) : nullptr;
+                if (f && owner == image.base) LogCodeOnce("player-removed", image.base + f->BeginAddress, 6144);
+            }
+        }
+        const uintptr_t own = CloneProcess(0); const bool his = !own || BeingRemoved(own);
+        Log("load: at once: the clone: %s%s", KillCloneNow(), his ? " (our player was gone already)" : "");
+    }
     RunInScriptContext([mode] {
         uint64_t argv[8] = {Fnv1a("player-2")}, ret[4] = {};
+        if (BeingRemoved(CloneProcess())) { Log("load: the game starts a load (mode %u) and is removing the clone itself; left to it", mode); return; }
         if (!SafeNative(BuildRva(0xD3BA00), 1, argv, ret) || !(ret[0] & 0xFF)) { Log("load request: mode %u, no clone entity to remove", mode); return; }   // entity-exists?
-        uint64_t k[8] = {Fnv1a("player-2")}, kr[4] = {};
-        bool killed = SafeNative(BuildRva(0xD4BB40), 1, k, kr) && kr[0];
-        Log("load: the game starts a load (mode %u); clone removed first: %s", mode, killed ? "yes" : "FAILED");
+        Log("load: the game starts a load (mode %u); clone removed first: %s", mode, KillClone() ? "yes" : "FAILED");
     });
 }
 
@@ -2402,7 +2500,9 @@ void GameBridge::TickHeldPackages(unsigned long long now) {
         for (const auto& p : set == &g_heldOwn ? ownPkgs_ : clonePkgs_) QueueLoadActor(p);
     }
 }
-void GameBridge::WatchCloneSpawn() { DeathWatchArm(BuildRva(0x3603788), BuildRva(0x1AF1270), BuildRva(0x411A510)); }
+// Who removes her, with a trap in every thread of the game: it answered its question long ago, and it is set and taken out in the
+// middle of a load. Only when asked for ([debug] death_watch).
+void GameBridge::WatchCloneSpawn() { if (!deathWatch_) { FaultWatchStart(); return; } DeathWatchArm(BuildRva(0x3603788), BuildRva(0x1AF1270), BuildRva(0x411A510)); }
 
 static bool ActorPackagesReady(const std::vector<std::string>& packages) {
     if (packages.empty()) return false;
@@ -2454,6 +2554,7 @@ void GameBridge::QueuePlayerShow(unsigned index, bool visible) {
     RunInScriptContext([this, index, visible] {
         uintptr_t p = PlayerProcess(index);
         if (!p) { Log("playershow: no player %u", index); return; }
+        if (visible && index == 1 && SwapScene() && !help_.Shown()) { Log("playershow: player 1 stays hidden, the story's Dina has her part"); return; }
         int r = SafeShowMeshes(p, visible);
         // Her cloth (jacket, sleeves: ProcessCharCloth props at Player+11264) is separate objects with their
         // own draw control; they stayed hidden on the clone (props 0/1 visible, 11:40), which is her
@@ -2941,8 +3042,7 @@ void GameBridge::QueueJumpToSection(uint64_t a, uint64_t b) {
         // The clone goes first (kill-entity 0xD4BB40 on 'player-2'): the jump reloads player 0, and the game
         // asserts when player 0 spawns while a player 1 exists (PC B 10-21 07:14:55, as 10-19 11:17).
         // Clone mode spawns her again once our player has been back 5 s.
-        uint64_t k[8] = {Fnv1a("player-2")}, kr[4] = {};
-        bool killed = SafeNative(BuildRva(0xD4BB40), 1, k, kr) && kr[0];
+        const bool killed = KillClone() != 0;
         Log("section: clone removed before the jump: %s", killed ? "yes" : "no clone");
         uint64_t argv[8] = {a, b, 0}, ret[4] = {};
         bool ok = SafeNative(BuildRva(0xD61500), 3, argv, ret);
@@ -2988,17 +3088,27 @@ void GameBridge::QueueWeaponInfo(unsigned index) {
 
 // M6 pickups, log-only (2026-10-19). Name the pickup processes taken here (for the other PC), and
 // check whether a pickup the other PC took exists here (entity-exists? 0xD3BA00, by name id).
-void GameBridge::QueueNamePickups(std::vector<uintptr_t> procs) {
-    RunOnGameFiber([this, procs] {
-        for (uintptr_t p : procs) {
-            std::string name = ProcessName(p);
-            if (name.empty() || name == "?") continue;
-            std::lock_guard lk(enemyMu_);
-            pickupOut_.push_back({Fnv1a(name), name});
-            Log("pickup: '%s' taken here, telling the other PC", name.c_str());
+bool GameBridge::InstallGlass() { return offPos_ && GlassInstall(MainModule().base, unsigned(offPos_)); }
+void GameBridge::QueueGlass(std::vector<GlassSeen> seen, std::vector<GlassBreak> tries) {
+    RunInScriptContext([this, seen = std::move(seen), tries = std::move(tries)] {
+        static int rows = 0;
+        for (const auto& s : seen) if (rows < 200) {
+            ++rows; const auto& b = s.b; uintptr_t found = 0; const bool there = GlassSame(b.pane, s.thing, found);
+            Log("glass: broke here: '%s' %016llx piece %d at %.1f %.1f %.1f, %s, fields %u of kinds %u/%u/%u, by its name: %s", ProcessName(s.thing).c_str(), static_cast<unsigned long long>(b.pane), static_cast<int>(b.piece), s.at.x, s.at.y, s.at.z,
+                s.fresh ? "whole until now" : "another piece", b.n, b.args[0].kind, b.args[1].kind, b.args[2].kind, there ? "found" : found ? "ANOTHER one" : "NOT found");
+            const auto& h = b.hit; if (h.on) Log("glass: by a hit at %.1f %.1f %.1f way %.2f %.2f %.2f force %.1f damage %.1f radius %.2f, %.2f %.2f, flags %x", h.v[0], h.v[1], h.v[2], h.v[4], h.v[5], h.v[6], h.v[8], h.v[9], h.v[10], h.v[11], h.v[12], h.flags);
+            else Log("glass: what hit it was NOT found, the partner's breaks without noise");
         }
-    }, true);
+        for (const auto& b : tries) {
+            uintptr_t thing = 0; const GlassDid did = GlassDo(b, &thing);
+            static const char* const said[] = {"is not here yet", "was broken already", "BROKE, the game has it in pieces", "asked, but the game does NOT have it in pieces", "FAILED", "broke WITHOUT noise"};
+            static int notHere = 0; if (did == GlassDid::NotHere ? notHere++ < 40 : rows++ < 400)
+                Log("glass: the partner's: %016llx piece %d%s%s%s %s", static_cast<unsigned long long>(b.pane), static_cast<int>(b.piece), thing ? " '" : "", thing ? ProcessName(thing).c_str() : "", thing ? "'" : "", said[int(did)]);
+            std::lock_guard lk(enemyMu_); glassTried_.push_back({b, did});
+        }
+    });
 }
+std::vector<std::pair<GlassBreak, GlassDid>> GameBridge::TakeGlassTried() { std::lock_guard lk(enemyMu_); return std::exchange(glassTried_, {}); }
 void GameBridge::QueueLogAttacks(std::vector<AttackRecord> recs, uint32_t droppedFromRing) {
     RunOnGameFiber([recs, droppedFromRing] {
         static const char* kHook[3] = {"send", "post", "player"};
@@ -3021,7 +3131,6 @@ void GameBridge::QueueLogAttacks(std::vector<AttackRecord> recs, uint32_t droppe
         if (droppedFromRing) Log("attack: %u records lost (ring full)", droppedFromRing);
     }, true);
 }
-std::vector<std::pair<uint64_t, std::string>> GameBridge::TakePickupOut() { std::lock_guard lk(enemyMu_); return std::exchange(pickupOut_, {}); }
 void GameBridge::QueuePickupCheck(uint64_t sid, const std::string& name, bool despawn) {
     RunInScriptContext([sid, name, despawn] {
         uint64_t argv[8] = {sid}, ret[4] = {};
@@ -3269,7 +3378,8 @@ void GameBridge::SetCloneMove(float x, float z, uint64_t held, const Vec3* pos, 
     // player. Until that is understood, no traversal press and no kJumped tap: she follows by stick and snap.
     if (!cloneTraversal_ || mirrorActive_) flags &= static_cast<uint8_t>(~kJumped);
     if (state && cloneTraversal_ && !mirrorActive_) {
-        if (auto* t = traversal_.Update(GetTickCount64(), state); t && !(held & t->button))
+        if (auto* t = traversal_.Update(GetTickCount64(), state); t && MoveFollow::Mine(state)) traversal_.Drop();   // MoveFollow sees to it
+        else if (t && !(held & t->button))
             Log("clonetraversal: %s -> button %llx at y %.2f", t->name, static_cast<unsigned long long>(t->button), pos ? pos->y : 0.f);
         flags &= static_cast<uint8_t>(~kJumped);
     }
@@ -3289,7 +3399,7 @@ void GameBridge::SetCloneMove(float x, float z, uint64_t held, const Vec3* pos, 
         if (t - lastBadSpotLog_ > 2000) { lastBadSpotLog_ = t; Log("clonedrive: ignoring a broken spot from the other PC (%g %g %g, yaw %g)", pos->x, pos->y, pos->z, yaw); }
         pos = nullptr;
     }
-    if (pos) { std::lock_guard lk(cloneMu_); cloneTarget_ = *pos; cloneTargetYaw_ = yaw; cloneTargetMoving_ = moving; cloneHasTarget_ = true; track_.Add(FrameMs(), clock, *pos); if (state) door_.Partner(GetTickCount64(), state, *pos, yaw); }
+    if (pos) { std::lock_guard lk(cloneMu_); cloneTarget_ = *pos; cloneTargetYaw_ = yaw; cloneTargetMoving_ = moving; cloneHasTarget_ = true; track_.Add(FrameMs(), clock, *pos); if (state) { door_.Partner(GetTickCount64(), state, *pos, yaw); move_.Partner(GetTickCount64(), state, *pos, yaw); } }
 }
 
 // The player's state machine state name id: sub_14133D6B0(player, out) -> pointer to it (FNV-1a of "Move",
@@ -3532,11 +3642,13 @@ int StartMeleeAction(uintptr_t player, uint64_t action, bool& asHer) {   // 1 ta
             {0x48,0x8B,0x88,0x08,0x31,0x00,0x00, 0x48,0x8B,0x11, 0x4C,0x8B,0x82,0x28,0x01,0x00,0x00, 0x48,0x8B,0x54,0x24,-1, 0x41,0xFF,0xD0}) != nullptr;
     }();
     // It faulted once inside the game's own choice of the move, on a character that was not there, and the game went on
-    // (2026-12-22 20:19:15). Whether that comes from GetPlayer() answering with her is tried by turns.
+    // (2026-12-22 20:19:15).
     static int faults = 0;
-    if (!known || faults >= 8) return -1;
-    asHer = faults % 2 == 0;
+    // One is enough: a start broken off half-way leaves something the game stops at seconds later (2026-12-25 13:05:44).
+    if (!known || faults) return -1;
+    asHer = true;
     if (asHer) SetPlayerOverride(player);
+    ClonePromptsFree(400);
     const int r = MeleeStartCall(player, action);
     SetPlayerOverride(0);
     if (r == -2) ++faults;
@@ -3684,6 +3796,7 @@ int GameBridge::StartPair(uint64_t foe, uint64_t action) {
     const uintptr_t her = PlayerProcess(1);
     if (!her) return -1;
     uint64_t argv[8] = {Fnv1a("player-2"), foe, action}, ret[4] = {};
+    ClonePromptsFree(400);
     SetPlayerOverride(her);
     const int ran = SafeNative(start, 8, argv, ret);
     SetPlayerOverride(0);
@@ -3694,12 +3807,918 @@ int GameBridge::StartPair(uint64_t foe, uint64_t action) {
     if (!ran) { ++pairFaults_; return -2; }
     return (ret[0] & 0xFF) || plays == action ? 1 : 0;
 }
+// What our own player is about to use, to know the door by its name when they open it. Reads one global of the game.
+void GameBridge::WatchOwnDoor(unsigned long long now, uint64_t state) {
+    static const uintptr_t best = NativeByName("get-best-nearby-interactable");
+    const bool door = state == kStateDoor;
+    if (door && !ownDoor_) Log("door: ours is %016llx, chosen %llu ms ago", (unsigned long long)ownNear_.load(), ownNear_ ? now - ownNearAt_.load() : 0ull);
+    ownDoor_ = door;
+    uint64_t argv[8] = {}, ret[4] = {};
+    if (!door && best && SafeNative(best, 0, argv, ret) && ret[0]) { ownNear_ = ret[0]; ownNearAt_ = now; }
+}
+// Our own hand taking something. What happens around it is written down as well: which of the three signs the game gives, and
+// what the body plays, has not been seen in any log yet.
+void GameBridge::WatchReach(unsigned long long now, uintptr_t p0, uint64_t state) {
+    ReachIn in; in.now = now; in.taken = PickedUpCount();
+    DWORD front = 0; GetWindowThreadProcessId(GetForegroundWindow(), &front);
+    in.pressed = ((Read<uint64_t>(BuildRva(0x824C860) + 0x528).value_or(0) & 0x10) || (useKey_ && (GetAsyncKeyState(useKey_) & 0x8000))) && front == GetCurrentProcessId() && !IsPaused().value_or(false);
+    in.blocked = state == OpenWatch::kScript || state == kStateDoor || state == kStateLadder || state == kStateMelee || state == kStateJump || state == kInventoryState || HoldsSomebody(state) || ownHealing_ || InCinematic();
+    in.usable = now - ownNearAt_ < 300 ? ownNear_.load() : 0;
+    for (int l = 0; l < 4; ++l) in.gesture[l] = GestureOf(p0, l);
+    const auto there = [](uint64_t sid) { uint64_t argv[8] = {sid}, ret[4] = {}; return SafeNative(BuildRva(0xD3BA00), 1, argv, ret) && (ret[0] & 0xFF); };
+    if (const uint64_t t = reachWatch_.Thing(); t) {
+        if (t != reachThing_) { reachThing_ = t; reachThere_ = there(t); }
+        else if (reachThere_ && !there(t)) { in.gone = true; reachThere_ = false; }
+    } else reachThing_ = 0;
+    const uint64_t before = reachWatch_.Thing();
+    Reach r = reachWatch_.Update(in);
+    if (const uint64_t t = reachWatch_.Thing(); t && t != before) {
+        // Which of the game's hands goes with it: known now, once it is taken the thing is gone.
+        const uintptr_t thing = GameThing(t); const auto at = thing ? Read<Vec3>(thing + offPos_) : std::nullopt, me = Read<Vec3>(p0 + offPos_); const auto q = Read<Quat>(p0 + offRot_);
+        const bool low = PlayerStanceOf(p0) > 0; int height = low ? 0 : 50; bool left = false, seen = false;
+        if (at && me && q && std::hypot(at->x - me->x, at->z - me->z) < 3 && std::fabs(at->y - me->y) < 3) {
+            const float r = YawFromQuat(*q); seen = true; height = static_cast<int>((at->y - me->y) * 100); left = (at->x - me->x) * std::cos(r) - (at->z - me->z) * std::sin(r) > 0.05f;
+        }
+        ownHand_ = PickHand(low, height, left, [](const Hand&) { return true; });
+        static int told = 0; if (told++ < 200) Log("reach: it lies %d cm over our feet%s, %s side, %s: %s", height, seen ? "" : " (not known, a guess)", left ? "left" : "right", low ? "crouched" : "standing", ownHand_->name);
+        static uint64_t said = 0; static int rows = 0;
+        if (t != std::exchange(said, t) && rows++ < 200) { const uintptr_t thing = GameThing(t); Log("reach: the button to use is down at %016llx '%s'", (unsigned long long)t, thing ? ProcessName(thing).c_str() : "?"); }
+    }
+    if (reachWatch_.Watching(now) && reachRows_ < 300) {
+        uint64_t seen[6] = {state, in.gesture[0], in.gesture[1], in.gesture[2], in.gesture[3], in.taken};
+        char layers[sizeof reachLayers_]{}; AnimLayersOf(p0, layers, sizeof layers);
+        if (std::memcmp(seen, reachSeen_, sizeof seen) || std::strcmp(layers, reachLayers_)) {
+            ++reachRows_; std::memcpy(reachSeen_, seen, sizeof seen); std::memcpy(reachLayers_, layers, sizeof layers);
+            Log("reachtrace: usable %016llx state %016llx gestures %016llx %016llx %016llx %016llx taken %u base %016llx layers%s", (unsigned long long)in.usable, (unsigned long long)seen[0], (unsigned long long)seen[1], (unsigned long long)seen[2],
+                (unsigned long long)seen[3], (unsigned long long)seen[4], in.taken, (unsigned long long)AnimStateOf(p0), layers);
+        }
+    }
+    if (ownReach_ && in.gesture[1] != ownReach_ && in.gesture[2] != ownReach_ && in.gesture[3] != ownReach_) ownReach_ = 0;
+    if (!r.why) return;
+    ownReach_ = r.gesture;
+    if (!r.gesture && ownHand_) r.gesture = ownHand_->gesture;   // the body named none: the one that fits
+    Log("reach: our player takes something: %016llx, gesture %016llx (%s)", (unsigned long long)r.thing, (unsigned long long)r.gesture, ReachWhy(r.why));
+    std::lock_guard lk(reachMu_); if (reachOut_.size() < 16) reachOut_.push_back(r);
+}
+std::vector<Reach> GameBridge::TakeReaches() { std::lock_guard lk(reachMu_); return std::exchange(reachOut_, {}); }
+void GameBridge::QueueReach(const Reach& r) { std::lock_guard lk(reachMu_); if (reachIn_.size() < 4) reachIn_.push_back(r); }
+// Drawers, cabinets and lockers (core/reach.h Opened). How the game is asked for what plays and to play it is as in Twelve Weeks
+// by Kellie - https://github.com/kelliex3/Twelve-Weeks (GPL-3.0; see NOTICE), winmm/src/engine/script.cpp and tools/ext/t2r-ext.c animate_now.
+namespace {
+uint64_t ClipOf(uint64_t who) {   // the animation on its first layer, by name; 0 none
+    static const uintptr_t fn = NativeByName("get-object-anim"); static bool off = false;
+    uint64_t argv[8] = {who, 1}, ret[4] = {}; if (!fn || off || !who) return 0;
+    if (!SafeNative(fn, 2, argv, ret)) { off = true; Log("open: get-object-anim FAULTED, left alone from now on"); return 0; }
+    return ret[0];
+}
+float ClipLength(uint64_t who, uint64_t clip) {   // 0: this body does not have it
+    static const uintptr_t fn = NativeByName("get-animation-duration"); static bool off = false;
+    uint64_t argv[8] = {who, clip}, ret[4] = {}; if (!fn || off || !clip) return 0;
+    if (!SafeNative(fn, 2, argv, ret)) { off = true; Log("open: get-animation-duration FAULTED, left alone from now on"); return 0; }
+    float v; const uint32_t low = uint32_t(ret[0]); std::memcpy(&v, &low, 4); return v > 0.05f && v < 60.f ? v : 0.f;
+}
+// A place as the game's scripts hold it: two words that say so, what it hangs from, and where it is on that.
+struct alignas(16) Frame { uint32_t magic[2] = {0x7fcccccc, 0x7fcccccc}; uint64_t binding = 0; float up[8] = {0, 0, 0, 0, 0, 0, 0, 1}, own[8] = {0, 0, 0, 1, 0, 0, 0, 1}; };
+static_assert(sizeof(Frame) == 0x50);
+Place FromWords(const float* w) { Place p; std::memcpy(p.p, w, 12); std::memcpy(p.q, w + 4, 16); return p; }
+Frame ToFrame(const Place& p) { Frame f; std::memcpy(f.own, p.p, 12); std::memcpy(f.own + 4, p.q, 16); return f; }
+std::optional<Place> FromFrame(uint64_t at) {
+    const auto f = at && at != ~0ull ? Read<Frame>(at) : std::nullopt; if (!f) return std::nullopt;
+    const Place p = f->magic[0] == 0x7fcccccc && f->magic[1] == 0x7fcccccc ? FromWords(f->up) * FromWords(f->own) : FromWords(reinterpret_cast<const float*>(&*f));
+    return p.Sound() ? std::optional(p) : std::nullopt;
+}
+float PhaseOf(uint64_t who, uint64_t clip) {   // 0 .. 1, -1 not playing or unknown
+    static const uintptr_t fn = NativeByName("get-animation-phase"); static bool off = false; float best = -1; if (!fn || off || !clip) return best;
+    for (uint64_t layer = 0; layer < 4; ++layer) {
+        uint64_t argv[8] = {who, layer, clip}, ret[4] = {}; if (!SafeNative(fn, 3, argv, ret)) { off = true; Log("open: get-animation-phase FAULTED, left alone from now on"); return -1; }
+        float v; const uint32_t low = uint32_t(ret[0]); std::memcpy(&v, &low, 4); if (std::isfinite(v) && v >= 0 && v <= 1.01f) best = std::max(best, v);
+    }
+    return best;
+}
+// Where the body is at that moment of the clip when it is laid out around `at`.
+std::optional<Place> BodyAt(uint64_t who, uint64_t clip, const Place& at, float phase) {
+    static const uintptr_t fn = NativeByName("get-channel-locator-from-ap-ref"); static bool off = false; if (!fn || off || !clip) return std::nullopt;
+    const Frame f = ToFrame(at); uint64_t argv[8] = {who, clip, reinterpret_cast<uint64_t>(&f), 0, Fnv1a("align"), Fnv1a("apReference")}, ret[4] = {}; std::memcpy(&argv[3], &phase, 4);
+    if (!SafeNative(fn, 6, argv, ret)) { off = true; Log("open: get-channel-locator-from-ap-ref FAULTED, left alone from now on"); return std::nullopt; }
+    return FromFrame(ret[0]);
+}
+constexpr const char* kParts[9] = {"drawer", "cab-r", "cab-l", "cab-r-short", "cab-l-short", "door", "door-l", "door-r", "handle"};   // what moves on such furniture
+std::optional<Place> PartOf(uint64_t thing, int part) {
+    static const uintptr_t fn = NativeByName("get-joint-locator"); static bool off = false; if (!fn || off) return std::nullopt;
+    uint64_t argv[8] = {thing, Fnv1a(kParts[part])}, ret[4] = {}; if (!SafeNative(fn, 2, argv, ret)) { off = true; Log("open: get-joint-locator FAULTED, left alone from now on"); return std::nullopt; }
+    return FromFrame(ret[0]);
+}
+bool PlayClip(uint64_t who, uint64_t clip, float blend, const Place* around = nullptr, float from = 0) {
+    static const uintptr_t alloc = NativeByName("#%alloc-array"), play = NativeByName("animate_"); static bool off = false;
+    if (!alloc || !play || off) return false;
+    const int n = around || from > 0 ? 2 : 1; uint64_t a[8] = {Fnv1a("single-frame"), 16, uint64_t(n), 1}, r[4] = {};
+    if (!SafeNative(alloc, 4, a, r) || !r[0]) { off = true; Log("open: no room for the arguments of animate, left alone from now on"); return false; }
+    const auto table = Read<uintptr_t>(r[0]); if (!table || !*table) return false;
+    uintptr_t entry[2] = {}; for (int i = 0; i < n; ++i) { const auto e = Read<uintptr_t>(*table + 8 * i); if (!e || !*e || !Read<uint64_t>(*e + 8)) return false; entry[i] = *e; }
+    *reinterpret_cast<int32_t*>(entry[0]) = 28; *reinterpret_cast<uint64_t*>(entry[0] + 8) = 0; std::memcpy(reinterpret_cast<void*>(entry[0] + 8), &blend, 4);   // 28: how long it blends in
+    static Frame f;   // the game copies it
+    if (around) { f = ToFrame(*around); *reinterpret_cast<int32_t*>(entry[1]) = 10; *reinterpret_cast<uint64_t*>(entry[1] + 8) = reinterpret_cast<uint64_t>(&f); }   // 10: what it is laid out around
+    else if (from > 0) { *reinterpret_cast<int32_t*>(entry[1]) = 58; *reinterpret_cast<uint64_t*>(entry[1] + 8) = 0; std::memcpy(reinterpret_cast<void*>(entry[1] + 8), &from, 4); }   // 58: where in it to begin
+    uint64_t b[8] = {who, clip, r[0]}, out[4] = {};
+    if (!SafeNative(play, 3, b, out)) { off = true; Log("open: animate FAULTED, left alone from now on"); return false; }
+    return true;
+}
+// The game's gesture_ with its own parameters, the two flags off that only a script task can use.
+bool GestureWithParams(uint64_t who, uint64_t gesture, uint64_t& said) {
+    static const uintptr_t alloc = NativeByName("alloc-gesture-play-params"), play = NativeByName("gesture_"); static bool off = false; if (!alloc || !play || off) return false;
+    uint64_t none[8] = {}, r[4] = {}; if (!SafeNative(alloc, 0, none, r) || !r[0] || r[0] == ~0ull || !Read<Frame>(r[0]) || !Read<uint64_t>(r[0] + 0x88)) { off = true; Log("reach: no parameters for gesture_, left alone from now on"); return false; }
+    reinterpret_cast<uint8_t*>(r[0])[0x20] = 0; reinterpret_cast<uint8_t*>(r[0])[0x21] = 0;
+    uint64_t a[8] = {who, gesture, r[0]}, out[4] = {}; if (!SafeNative(play, 3, a, out)) { off = true; Log("reach: gesture_ FAULTED, left alone from now on"); return false; }
+    said = out[0]; return true;
+}
+}
+// The partner's, on the clone, with the game's own hands (core/reach.h kHands): asked of her gestures directly, then by the game's native, and
+// only if her body plays neither, a movement of ours (core/bodypose.h Grab).
+void GameBridge::HandOut(unsigned long long now, uintptr_t her, uint64_t gesture) {
+    static const uint64_t hers = Fnv1a("player-2");
+    if (const Hand* h = HandOf(gesture)) {   // is it there on her? else the nearest that is
+        static bool told = false;
+        if (!std::exchange(told, true)) { std::string all; char t[24]; for (const auto& x : kHands) { snprintf(t, sizeof t, " (%.2f s)", ClipLength(hers, x.clip)); all += std::string(" ") + x.name + t; } Log("reach: the game's hands on her, 0 is not there:%s", all.c_str()); }
+        const Hand* got = PickHand(h->crouched, h->height, h->left, [&](const Hand& x) { return ClipLength(hers, x.clip) > 0; });
+        if (got) h = got;
+        gesture = h->gesture; Log("reach: for her %s%s", h->name, got ? "" : ", though none seems to be there");
+    }
+    const int ran = PlayGestureDirect(BuildRva(0x1DDA660), her, gesture);
+    Log("reach: the clone is given %016llx: %s", (unsigned long long)gesture, ran == 1 ? "asked" : "FAILED");
+    herReach_ = gesture; herReachAt_ = now; herReachTry_ = 0; herWay_ = PlayerStanceOf(her);
+}
+void GameBridge::TickHand(unsigned long long now, uintptr_t her) {
+    if (grabAt_ && now - grabAt_ > 700) { grabAt_ = 0; Log("reach: our own hand was on her body in %u frames", OwnGrabFrames(1)); }
+    if (!herReach_) return;
+    for (int l = -1; l < 4; ++l) if (GestureOf(her, l) == herReach_) { Log("reach: the clone plays it, the game's own, layer %d, after %llu ms, way %d", l, now - herReachAt_, herReachTry_ + 1); herReach_ = 0; return; }
+    if (now - herReachAt_ <= 100) return;   // seen after 31 to 47 ms when it takes (log 8afb5f63)
+    static const uint64_t hers = Fnv1a("player-2"); ++herReachTry_; uint64_t said = 0;
+    if (herReachTry_ == 1) { const bool ok = GestureWithParams(hers, herReach_, said); Log("reach: not yet; the game's gesture_: %s, it says %016llx (stance %d)", ok ? "asked" : "not possible", (unsigned long long)said, herWay_); herReachAt_ = now; return; }
+    if (herReachTry_ == 2) {   // crouched none of them took (same log), standing all did: the standing one, for the arm alone
+        const Hand* h = HandOf(herReach_); const Hand* up = PickHand(false, h ? h->height : 50, h && h->left, [](const Hand& x) { return !x.crouched && ClipLength(Fnv1a("player-2"), x.clip) > 0; });
+        if (up && up->gesture != herReach_) { herReach_ = up->gesture; const int ran = PlayGestureDirect(BuildRva(0x1DDA660), her, herReach_); Log("reach: not yet; the standing one, %s: %s", up->name, ran == 1 ? "asked" : "FAILED"); herReachAt_ = now; return; }
+    }
+    Log("reach: the clone does NOT play %016llx in any way", (unsigned long long)std::exchange(herReach_, 0));
+    bodypose::Grab g; g.kind = bodypose::Grab::Take; g.height = PlayerStanceOf(her) == 0 ? 0.55f : 0.20f;
+    const bool ok = OwnGrab(1, BuildRva(0x411A510), her, g); grabAt_ = ok ? now : 0;
+    Log("reach: so a hand of ours: %s", ok ? "begun" : "NOT possible on this body");
+}
+void GameBridge::TickReach(unsigned long long now) {
+    std::vector<Reach> in; { std::lock_guard lk(reachMu_); in.swap(reachIn_); }
+    const uintptr_t her = PlayerProcess(1);
+    if (!her) { herReach_ = 0; grabAt_ = 0; if (!in.empty()) Log("reach: the partner takes something, but there is no clone"); return; }
+    TickHand(now, her);
+    if (in.empty()) return;
+    const Reach r = in.back(); const uint64_t state = PlayerStateOf(her);
+    bool lies; { std::lock_guard lk(downMu_); lies = GetTickCount64() - downAt_ < 1000 && (downNow_.herDown || downNow_.herDead); }
+    bool does = false; for (int l = 0; l < 4 && r.gesture; ++l) does |= GestureOf(her, l) == r.gesture;
+    const char* no = copyGiven_ ? "the copy of the pose shows it" : InCinematic() ? "a scene plays" : lies ? "she is down" : now < openHold_ ? "she opens something" :
+                     state == kStateDoor || state == kStateLadder || state == kStateMelee || HoldsSomebody(state) ? "she is busy" : does ? "she does it already" : nullptr;
+    if (no) { Log("reach: the partner takes something, not played: %s", no); return; }
+    HandOut(now, her, r.gesture ? r.gesture : kHands[PlayerStanceOf(her) > 0 ? 6 : 0].gesture);
+}
+void GameBridge::WatchOpen(unsigned long long now, uintptr_t p0, uint64_t state) {
+    static uint64_t asked = 0; static bool holds = false;
+    const uint64_t near_ = now - ownNearAt_ < 1500 ? ownNear_.load() : 0;
+    if (near_ != std::exchange(asked, near_)) { const uintptr_t t = near_ ? GameThing(near_) : 0; holds = t && IsContainer(ProcessName(t)); if (holds) openNear_ = near_; }
+    if (holds) openLately_.Saw(now, near_);
+    // Not always the container itself: what lies in it is chosen in its place, seen through the open side (log 776441e9, 10:32:50: the locker at
+    // 48.98, the health kit in it at 50.21, and our player opened the locker). Then it is the one, of those near a moment ago, that moves.
+    if (openWatch_.Thing() && !openSure_) for (const uint64_t c : openLately_.Since(now)) if (const float ph = PhaseOf(c, ClipOf(c)); ph > 0.01f && ph < 0.99f) {
+        openSure_ = true; openWatch_.Is(c); openNear_ = c; Log("open: it was not what the button was for; %016llx moves, at %.2f of its animation", (unsigned long long)c, ph); break;
+    }
+    const uint64_t thing = openWatch_.Thing();
+    const uint64_t clip = thing ? ClipOf(thing) : 0, body = thing ? ClipOf(Fnv1a("player")) : 0;
+    if (const uint64_t seen[3] = {thing, clip, body}; thing && std::memcmp(seen, openSeen_, sizeof seen)) {
+        std::memcpy(openSeen_, seen, sizeof seen); static int rows = 0;
+        if (rows++ < 120) { char layers[1024]; const uintptr_t t = GameThing(thing); AnimLayersOf(t, layers, sizeof layers); Log("open: ours plays %016llx (%.2f s), the thing %016llx (%.2f s), its layers%s", (unsigned long long)body, ClipLength(Fnv1a("player"), body), (unsigned long long)clip, ClipLength(thing, clip), layers); }
+    }
+    const auto pos = Read<Vec3>(p0 + offPos_); const auto q = Read<Quat>(p0 + offRot_); if (!pos || !q || InCinematic()) return;
+    static const uint64_t ourselves = Fnv1a("player"); static const auto placeOf = [](Quat turn, Vec3 at) { Place p; p.p[0] = at.x; p.p[1] = at.y; p.p[2] = at.z; std::memcpy(p.q, &turn, 16); return p; };
+    // Another of the kind, not opened yet, for the clone alone (dina cajon): this is how it is with two PCs.
+    if (openAsk_ == 1) {
+        const uintptr_t t = openNear_ ? GameThing(openNear_) : 0; const auto tp = t ? Read<Vec3>(t + offPos_) : std::nullopt; const auto tq = t ? Read<Quat>(t + offRot_) : std::nullopt;
+        if (!tp || !tq || Distance(*tp, *pos) > 2.6f) openAsk_ = 3; else if (openedHere_.count(openNear_)) openAsk_ = 4;
+        else {
+            const std::string name = ProcessName(t).substr(0, 9); const std::pair<Opened, Place>* like = nullptr;
+            for (const auto& k : openKnown_) if (ClipLength(openNear_, k.first.thingClip) > 0) { const uintptr_t kt = GameThing(k.first.thing); if (!like || (kt && ProcessName(kt).substr(0, 9) == name)) like = &k; }
+            const bool locker = IsLocker(ProcessName(t)); const auto usual = KnownOpening(locker);   // one of the kind, of an earlier day
+            if (!like && ClipLength(openNear_, usual.first.thingClip) > 0) like = &usual;
+            Opened twin; if (like) twin = Twin(like->first, like->second, openNear_, placeOf(*tq, *tp)); else { twin.thing = openNear_; twin.pos = *pos; twin.yaw = YawFromQuat(*q); twin.twin = true; }   // its own script knows how
+            OnFloor(twin, pos->y);
+            openAsk_ = 2; std::lock_guard lk(reachMu_); openOut_.push_back(twin);
+        }
+        Log("open: another of the kind asked for: %016llx '%s': %s", (unsigned long long)openNear_, t ? ProcessName(t).c_str() : "?", openAsk_ == 2 ? "yes" : openAsk_ == 3 ? "none is near" : "it is open already");
+    }
+    // What the game laid our body's animation out around: where the body is now, less where the clip has it at this moment.
+    Place around; bool known = false;
+    if (thing && body && state == OpenWatch::kScript) if (const float ph = PhaseOf(ourselves, body); ph >= 0) if (const auto c = BodyAt(ourselves, body, {}, ph)) {
+        around = placeOf(*q, *pos) * c->Back(); known = around.Sound(); static int rows = 0;
+        if (known && rows++ < 150) Log("open: ours at %.2f of it, %.2f %.2f %.2f yaw %.2f: laid out around %.2f %.2f %.2f yaw %.2f", ph, pos->x, pos->y, pos->z, YawFromQuat(*q), around.p[0], around.p[1], around.p[2], around.Yaw());
+    }
+    if (thing && openSure_ && clip && (parts_.thing != thing || parts_.hers)) WatchParts(now, thing, clip, false, ClipLength(thing, clip));
+    uint64_t one = holds ? near_ : 0;
+    if (!thing) { openSure_ = one != 0; if (!one) for (const uint64_t c : openLately_.Since(now)) if (const uintptr_t t = GameThing(c)) if (const auto at = Read<Vec3>(t + offPos_); at && std::hypot(at->x - pos->x, at->z - pos->z) < 1.8f) { one = c; break; } }
+    Opened o; if (!openWatch_.Update(now, state, one, *pos, YawFromQuat(*q), clip, body, o, known ? &around : nullptr)) return;
+    if (!openSure_) { Log("open: our player did something by a container, but none of them moved"); return; }
+    const uintptr_t t = GameThing(o.thing); openedHere_.insert(o.thing);
+    if (const auto tp = t ? Read<Vec3>(t + offPos_) : std::nullopt; tp) if (const auto tq = Read<Quat>(t + offRot_); tq && o.thingClip) { if (openKnown_.size() > 30) openKnown_.erase(openKnown_.begin()); openKnown_.push_back({o, placeOf(*tq, *tp)}); Log("open: it is at %.2f %.2f %.2f yaw %.2f", tp->x, tp->y, tp->z, YawFromQuat(*tq)); }
+    Log("open: our player opens %016llx '%s': it plays %016llx, the body %016llx%s", (unsigned long long)o.thing, t ? ProcessName(t).c_str() : "?", (unsigned long long)o.thingClip, (unsigned long long)o.bodyClip, o.fixed ? "" : "; what it is laid out around is NOT known");
+    std::lock_guard lk(reachMu_); if (openOut_.size() < 8) openOut_.push_back(o);
+}
+// Does the furniture really move? Its doors and drawers are looked at while it should. If they do not on this PC's own copy, the next way.
+void GameBridge::WatchParts(unsigned long long now, uint64_t thing, uint64_t clip, bool hers, float length) {
+    parts_ = {}; parts_.thing = thing; parts_.clip = clip; parts_.hers = hers; parts_.length = length; parts_.from = now; std::string all;
+    for (int i = 0; i < 9; ++i) if (const auto p = PartOf(thing, i)) { parts_.last[i] = *p; parts_.has[i] = parts_.any = true; all += std::string(" ") + kParts[i]; }
+    if (hers && !realOpen_.On()) parts_.run.Begin(now, length);
+    static int rows = 0; if (rows++ < 60) Log("open: %s: its parts:%s", hers ? "for the partner" : "by our player", parts_.any ? all.c_str() : " none by the names known");
+}
+void GameBridge::TickParts(unsigned long long now) {
+    auto& w = parts_; if (!w.thing) return;
+    if (!GameThing(w.thing)) { w.thing = 0; return; }
+    float most = 0; for (int i = 0; i < 9; ++i) if (w.has[i]) if (const auto p = PartOf(w.thing, i)) { most = std::max(most, p->From(w.last[i])); w.last[i] = *p; }
+    // The jump to the first pose is no opening: one done again goes from open to closed at once (1.63 in log 776441e9, taken for it by v8.44).
+    const float since = float(now - w.from) / 1000; if (since > 0.15f) w.path += most;
+    const float ph = PhaseOf(w.thing, w.clip);
+    if (w.hers) {
+        using Do = ClipRun::Do; const auto was = w.run.Way(); const ClipRun::Out go = w.run.Update(now, ph, w.any ? w.path : -1.f);
+        if (w.run.Way() != was) Log("open: the clip stands at %.2f after %.2f s, its parts went %.2f: %s", ph, since, w.path, w.run.Name());
+        if (go.what == Do::Again) PlayClip(w.thing, w.clip, 0.f, nullptr, go.value);
+        else if (go.what != Do::Nothing) {
+            static const uintptr_t speed = NativeByName("set-animation-speed"), phase = NativeByName("set-animation-phase"); static bool off = false; const uintptr_t fn = go.what == Do::Speed ? speed : phase;
+            for (uint64_t layer = 0; layer < 4 && fn && !off; ++layer) { uint64_t a[8] = {w.thing, 0, layer, w.clip}, r[4] = {}; std::memcpy(&a[1], &go.value, 4); if (!SafeNative(fn, 4, a, r)) { off = true; Log("open: set-animation-%s FAULTED, left alone from now on", go.what == Do::Speed ? "speed" : "phase"); } }
+        }
+    }
+    if (now - w.rowAt >= 200) { w.rowAt = now; static int rows = 0; if (rows++ < 400) Log("open: %s, way %d: %.2f s, the clip at %.2f, its parts went %.2f so far", w.hers ? "for the partner" : "by our player", w.hers ? w.run.Way() : 0, since, ph, w.path); }
+    if (since > w.length + 0.4f && (!w.hers || w.run.Over())) { SayContainer(w.hers ? "after hers" : "after ours", w.thing); Log("open: %s, way %d: done, its parts went %.2f: %s", w.hers ? "for the partner" : "by our player", w.hers ? w.run.Way() : 0, w.path, !w.any ? "no parts to judge by" : w.path < 0.04f ? "it did NOT move" : "it moved"); w.thing = 0; }
+}
+std::vector<Opened> GameBridge::TakeOpened() { std::lock_guard lk(reachMu_); return std::exchange(openOut_, {}); }
+void GameBridge::QueueOpened(const Opened& o, bool again) { std::lock_guard lk(reachMu_); openAgain_ = again; if (openIn_.size() < 4) openIn_.push_back(o); }
+// How the game itself has a container: the same is written down after our own player opened one, to compare.
+void GameBridge::SayContainer(const char* when, uint64_t thing) {
+    static int rows = 0; if (rows++ > 60) return;
+    static const uintptr_t ask[3] = {NativeByName("get-script-state"), NativeByName("interactable-enabled?"), NativeByName("get-openable-spawned-pickup")}; uint64_t say[3] = {};
+    for (int i = 0; i < 3; ++i) { uint64_t a[8] = {thing}, r[4] = {}; if (ask[i] && SafeNative(ask[i], 1, a, r)) say[i] = r[0]; }
+    Log("open: %s: its script is at %016llx, to be used %d, what it gave %016llx", when, (unsigned long long)say[0], int(say[1] & 0xFF), (unsigned long long)say[2]);
+}
+// The script a thing of the world runs, as kill-entity asks for it (0xD4F031).
+static uintptr_t ScriptOf(uintptr_t process) {
+    static const uintptr_t fn = [] {
+        const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
+        const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
+        if (body) SetScriptAsker(call(body + 0xAA));
+        return body ? call(body + 0x71) : 0;
+    }();
+    if (!fn || !process) return 0;
+    __try { return reinterpret_cast<uintptr_t (*)(uintptr_t)>(fn)(process); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+static std::atomic<uint64_t> openingNow_{0};   // what the partner opens right now
+void GameBridge::SayCalls(const char* when) {
+    static int rows = 0; if (rows++ > 40) return;
+    std::vector<ScriptCall> v; const unsigned n = ScriptForCalls(&v); std::string all; char x[40]; std::unordered_map<uintptr_t, uint64_t> ids; for (const auto& e : NativeRegistry()) ids[e.obj] = e.id;
+    for (const auto& c : v) { snprintf(x, sizeof x, " %016llx%s x%u", (unsigned long long)ids[c.native], c.named ? "*" : "", c.times); if (all.size() > 850) { Log("open: %s, its script called:%s", when, all.c_str()); all.clear(); } all += x; }
+    Log("open: %s, its script called:%s; %u times in all (* named the player)", when, all.c_str(), n);
+}
+// A message to a container; `as` is the player meanwhile.
+bool GameBridge::SendTo(uintptr_t thing, uintptr_t as, uintptr_t sender, const Heard& h) {
+    const auto handle = [](uintptr_t p, uint64_t (&o)[2]) { o[0] = p ? Read<uint64_t>(p + 0x80).value_or(0) : 0; o[1] = p ? Read<uint32_t>(p + 0x94).value_or(0) : 0; };
+    uint64_t to[2], from[2]; handle(thing, to); handle(sender, from); if (!to[0] || !fnEventSend_) return false;
+    alignas(16) uint8_t out[64] = {}; uint64_t v[4][2]; for (int i = 0; i < 4; ++i) { v[i][0] = h.value[i]; v[i][1] = static_cast<uint64_t>(h.kind[i]) << 32; }
+    const auto* a = reinterpret_cast<const EventArg*>(v); bool ok = true;
+    SetPlayerOverride(as);
+    __try { reinterpret_cast<EventSendFn>(fnEventSend_)(out, from, h.name, reinterpret_cast<const ProcessHandle*>(to), a, a + 1, a + 2, a + 3); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    SetPlayerOverride(0);
+    return ok;
+}
+// Opened for good on this PC, by its own script, with the clone as who opens it. False: not this way.
+bool GameBridge::RealOpenBegin(unsigned long long now, uintptr_t her) {
+    const uintptr_t t = GameThing(opening_.thing), script = realOff_ || !t ? 0 : ScriptOf(t);
+    if (!script) { Log("open: not with its own script: %s", realOff_ ? "that moved our own player before" : !t ? "it is not here" : "it has none"); return false; }
+    SayContainer("before hers", opening_.thing); openingNow_ = opening_.thing;
+    openTail_ = 0;
+    ScriptFor([]() -> uintptr_t { const uintptr_t at = GameThing(openingNow_); return at ? ScriptOf(at) : 0; }, []() -> uintptr_t { return g_updateBridge ? g_updateBridge->PlayerProcess(1) : 0; }, 120000);
+    arm_ = {}; realOpen_.Begin({now, 0, PlayerStateOf(her), PlayerStateOf(PlayerProcess(0)), 0});
+    Log("open: with its own script, she as who opens it"); return true;
+}
+// Whether our own player's arm goes to what the partner opens: the user sees it, the log did not.
+void GameBridge::WatchArm(int why) {
+    const uintptr_t me = PlayerProcess(0); armWatchAt_[0] = JointTurnAt(me, armSide_ ? bodypose::ShoulderR : bodypose::ShoulderL); armWatchAt_[1] = JointTurnAt(me, armSide_ ? bodypose::ElbowR : bodypose::ElbowL);
+    if (armWatchAt_[0] && armWatchAt_[1]) armWatchWant_ = why; else Log("arm: its joints are not known, not watched");
+}
+void GameBridge::LookAtArm(unsigned long long now) {
+    static unsigned long long at = 0; static int bad = 0; static const uintptr_t joint = NativeByName("get-joint-position");
+    const uintptr_t t = GameThing(opening_.thing); if (now - at < 80 || !joint || bad > 5 || !t) return;
+    at = now; const auto thing = Read<Vec3>(t + offPos_); Vec3 v[4]; const char* const names[4] = {"r_shoulder", "r_wrist", "l_shoulder", "l_wrist"};
+    if (!thing) return;
+    for (int i = 0; i < 4; ++i) { uint64_t argv[8] = {Fnv1a("player"), Fnv1a(names[i])}, ret[4] = {}; const auto p = SafeNative(joint, 2, argv, ret) && ret[0] ? Read<Vec3>(ret[0]) : std::nullopt; if (!p || !SpotSane(*p)) { ++bad; return; } v[i] = *p; }
+    const float right = ArmWatch::Towards(v[0], v[1], *thing), left = ArmWatch::Towards(v[2], v[3], *thing); arm_.Saw(std::max(right, left));
+    // Who writes the arm: looked at once while it reaches, and once later. And whether what is measured is our player at all.
+    static bool seen = false; if (!arm_.Reached() || std::exchange(seen, true)) return;
+    const uintptr_t me = PlayerProcess(0), her = PlayerProcess(1); const auto mine = me ? Read<Vec3>(me + offPos_) : std::nullopt, hers = her ? Read<Vec3>(her + offPos_) : std::nullopt;
+    Log("arm: the %s one; that shoulder is %.2f m from our player and %.2f from her", right > left ? "right" : "left", mine ? std::hypot(v[0].x - mine->x, v[0].z - mine->z) : -1.f, hers ? std::hypot(v[0].x - hers->x, v[0].z - hers->z) : -1.f);
+    armSide_ = right > left; WatchArm(1); armWatchLater_ = now + 8000;
+}
+void GameBridge::SayArm() {
+    static const char* const ways[] = {"its hand given to her", "and the goals left out"};
+    Log("open: OUR arm, %s: %.2f m towards it at first, %.2f at most, %d looks: %s", ways[armProbe_.Now()], arm_.First(), arm_.Most(), arm_.Looks(), arm_.Looks() < 8 ? "not measured" : arm_.Reached() ? "it REACHED for it" : "it stayed");
+    for (const auto& l : HandTieSaid()) Log("tie: %s", l.c_str());
+    if (arm_.Looks() >= 8 && armProbe_.Result(arm_.Reached())) Log("open: %s", armProbe_.Kept() ? "so it is done from now on" : armProbe_.Failed() ? "neither way keeps it still" : "the next one the other way");
+    arm_ = {};
+}
+void GameBridge::RealOpenTick(unsigned long long now, uintptr_t her) {
+    using Do = RealOpen::Do; const uint64_t clip = ClipOf(opening_.thing), hers = Fnv1a("player-2");
+    const Do what = realOpen_.Update({now, PhaseOf(opening_.thing, clip), PlayerStateOf(her), PlayerStateOf(PlayerProcess(0)), ScriptForCalls()});
+    if (what == Do::Nothing) {
+        if (realOpen_.On()) openHold_ = now + 500;
+        if (const uintptr_t t = GameThing(opening_.thing)) if (const auto at = Read<Vec3>(t + offPos_)) HandTie(BuildRva(0x411A510), offPos_, at->x, at->z, armProbe_.Now() == ArmProbe::Alone);
+        if (realOpen_.Moving()) LookAtArm(now);
+        if (realOpen_.Moving() && openBody_ && now - openAt_ > 400) {   // it opened: does she do it?
+            openBody_ = false; const uint64_t plays = ClipOf(hers), state = PlayerStateOf(her); const bool does = RealOpen::Moved(state) || plays == opening_.bodyClip;
+            Log("open: she plays %016llx, state %016llx: %s", (unsigned long long)plays, (unsigned long long)state, does ? "moved by it" : !opening_.bodyClip ? "not moved by it, and no animation is known" : PlayClip(hers, opening_.bodyClip, 0.15f, opening_.fixed ? &opening_.at : nullptr) ? "not moved by it: given ours" : "not moved by it, ours FAILED");
+        }
+        return;
+    }
+    // Not interact-with: it marks the thing as used (0x1BB4469) and its script did nothing, so our own player could not open it any more
+    // either (log 5afe2446: "to be used 0", three times).
+    if (what == Do::Use || what == Do::Tell) {
+        const uintptr_t t = GameThing(opening_.thing); const bool ran = t && SendTo(t, her, her, Heard::Open(opening_.thing));
+        Log("open: %s: %s", what == Do::Use ? "told as when our player opens it" : "nothing yet; once more", ran ? "sent" : "FAILED"); openHold_ = now + 1500; return;
+    }
+    if (what == Do::Began) {
+        // The game takes the button away when our player presses it (log 474e9fbe, "to be used" 0 after ours and 1 after hers). Here nobody did.
+        static const uintptr_t off = NativeByName("interactable-disable"); uint64_t v[8] = {opening_.thing}, r[4] = {}; const int done = SafeNative(off, 1, v, r); SayContainer(done ? "its button is taken away" : "its button could NOT be taken away", opening_.thing);
+        const float length = ClipLength(opening_.thing, clip); Log("open: it opens for her: %016llx (%.2f s), she plays %016llx, state %016llx", (unsigned long long)clip, length, (unsigned long long)ClipOf(hers), (unsigned long long)PlayerStateOf(her)); WatchParts(now, opening_.thing, clip, true, length); openAt_ = now; openBody_ = true; openHold_ = now + 1500; return; }
+    SayArm(); SayCalls(what == Do::Over ? "over" : what == Do::GaveUp ? "it did not begin" : "it moves OUR player"); openHold_ = 0; openStep_ = 0; openBody_ = false; if (what == Do::Over) { openTail_ = opening_.thing; ScriptForLeave(); } else ScriptForEnd();
+    if (what == Do::Over) { SayContainer("now", opening_.thing); openDone_ = 1; return; }
+    openedHere_.erase(opening_.thing); if (what == Do::TookOurs) { realOff_ = true; return; }
+    // The way of v8.45: seen open, but for the game it is not.
+    openDone_ = 2; if (opening_.thingClip) { realNot_ = true; std::lock_guard lk(reachMu_); openIn_.insert(openIn_.begin(), opening_); }
+}
+// The partner opens one: she stands where they stood and does it, and this PC's own copy moves with her.
+// She is done, but its script goes on for a while waiting to be told that what is inside is taken, on our own pad. It stays hers until it is
+// through with that, or our own player comes to it.
+void GameBridge::TickOpenTail(unsigned long long now) {
+    static unsigned long long since = 0, looked = 0; static uint64_t of = 0; if (!openTail_) { of = 0; return; }
+    if (of != openTail_) { of = openTail_; since = now; } if (now - looked < 100) return; looked = now;
+    static const uintptr_t state = NativeByName("get-script-state"); uint64_t a[8] = {openTail_}, r[4] = {}; const uintptr_t t = GameThing(openTail_), p0 = PlayerProcess(0);
+    const uint64_t at = t && state && SafeNative(state, 1, a, r) ? r[0] : 0; const auto its = t ? Read<Vec3>(t + offPos_) : std::nullopt, ours = p0 ? Read<Vec3>(p0 + offPos_) : std::nullopt;
+    const bool here = its && ours && std::hypot(its->x - ours->x, its->z - ours->z) < 1.2f, through = !t || at == 0x3112ec9aa29ab642ull;   // where it ends (log 474e9fbe)
+    if (!here && !through && now - since < 100000) return;
+    Log("open: it is ours again after %llu ms: %s, its script at %016llx", now - since, through ? "it is through" : here ? "our player is at it" : "long enough", (unsigned long long)at); openTail_ = 0; ScriptForEnd();
+}
+void GameBridge::TickOpen(unsigned long long now) {
+    TickOpenTail(now);
+    if (armWatchLater_ && now > armWatchLater_) { armWatchLater_ = 0; WatchArm(2); }
+    static const uint64_t hers = Fnv1a("player-2");
+    if (const unsigned n = LoadRequests() + CheckpointRestarts(); n != openLoads_) { openLoads_ = n; openedHere_.clear(); openStep_ = 0; openHold_ = 0; ScriptForEnd(); openTail_ = 0; realOpen_ = {}; parts_.thing = 0; openNear_ = 0; openLately_ = {}; std::lock_guard lk(reachMu_); openIn_.clear(); }
+    TickParts(now);
+    const uintptr_t her = PlayerProcess(1);
+    if (!openStep_) {
+        bool again; { std::lock_guard lk(reachMu_); if (openIn_.empty()) return; opening_ = openIn_.front(); openIn_.erase(openIn_.begin()); again = openAgain_; }
+        const uintptr_t t = GameThing(opening_.thing); const bool new_ = openedHere_.insert(opening_.thing).second, seenOnly = std::exchange(realNot_, false);
+        if (t && her && new_ && !again && !seenOnly) {
+            const auto at = Read<Vec3>(her + offPos_); const uint64_t state = PlayerStateOf(her); bool lies; { std::lock_guard lk(downMu_); lies = GetTickCount64() - downAt_ < 1000 && (downNow_.herDown || downNow_.herDead); }
+            if (at && !InCinematic() && !lies && state != kStateMelee && !HoldsSomebody(state) && WorldSpotUsable(opening_.pos, &*at) && RealOpenBegin(now, her)) {
+                Log("open: the partner's %016llx '%s'", (unsigned long long)opening_.thing, ProcessName(t).c_str());
+                { std::lock_guard lk(cloneMu_); openSpot_ = opening_.pos; openYaw_ = opening_.yaw; }
+                openAt_ = now; openHold_ = now + 1500; openPlace_ = true; openStep_ = 10; return;
+            }
+        }
+        float length = t ? ClipLength(opening_.thing, opening_.thingClip) : 0.f;
+        const char* said = !t ? "is not in this level" : !new_ && !again ? "was open here already" : length <= 0 ? "does not have that animation" : (WatchParts(now, opening_.thing, opening_.thingClip, true, length), PlayClip(opening_.thing, opening_.thingClip, 0.f)) ? "is asked to open" : "FAILED";
+        Log("open: the partner's %016llx '%s' %s (%016llx, %.2f s)", (unsigned long long)opening_.thing, t ? ProcessName(t).c_str() : "?", said, (unsigned long long)opening_.thingClip, length);
+        const auto at = her ? Read<Vec3>(her + offPos_) : std::nullopt; const uint64_t state = her ? PlayerStateOf(her) : 0;
+        bool lies; { std::lock_guard lk(downMu_); lies = GetTickCount64() - downAt_ < 1000 && (downNow_.herDown || downNow_.herDead); }
+        const char* no = !her || !at ? "there is no clone" : copyGiven_ ? "the copy of the pose shows it" : InCinematic() ? "a scene plays" : lies ? "she is down" : state == kStateMelee || HoldsSomebody(state) ? "she fights" :
+                         !WorldSpotUsable(opening_.pos, &*at) ? "that place cannot be" : nullptr;
+        openAt_ = now;
+        if (no) { Log("open: the clone does not do it: %s", no); return; }
+        // Where the clip has her at its start; without what it is laid out around, where the partner stood.
+        const auto start = opening_.fixed ? BodyAt(hers, opening_.bodyClip, opening_.at, 0.f) : std::nullopt; const Vec3 there = start ? Vec3{start->p[0], opening_.pos.y, start->p[2]} : opening_.pos; const float yaw = start ? start->Yaw() : opening_.yaw;
+        const bool good = Distance(there, opening_.pos) < 2.f; if (!good) opening_.fixed = false;
+        Log("open: she begins at %.2f %.2f %.2f yaw %.2f; the partner stood at %.2f %.2f %.2f yaw %.2f%s", there.x, there.y, there.z, yaw, opening_.pos.x, opening_.pos.y, opening_.pos.z, opening_.yaw, !start ? " (no start known)" : good ? "" : " (too far, not used)");
+        { std::lock_guard lk(cloneMu_); openSpot_ = good ? there : opening_.pos; openYaw_ = good ? yaw : opening_.yaw; }
+        openHold_ = now + 2400; openPlace_ = true; openStep_ = 1; openBody_ = false;
+        return;
+    }
+    if (!her) { openStep_ = 0; openHold_ = 0; ScriptForEnd(); openTail_ = 0; realOpen_ = {}; return; }
+    if (openStep_ == 10) { RealOpenTick(now, her); return; }
+    const auto ours = [&](const char* why) { Log("open: her body: %s; a hand that takes instead", why); HandOut(now, her, kHands[PlayerStanceOf(her) > 0 ? 4 : 2].gesture); };
+    if (openStep_ == 1 && now - openAt_ >= 100) {   // she is there by now
+        openStep_ = 2; const float length = ClipLength(hers, opening_.bodyClip); openBody_ = length > 0 && PlayClip(hers, opening_.bodyClip, 0.15f, opening_.fixed ? &opening_.at : nullptr);
+        if (openBody_) { openHold_ = openAt_ + 100 + static_cast<unsigned long long>(std::min(length, 4.f) * 1000); Log("open: her body is given %016llx (%.2f s)", (unsigned long long)opening_.bodyClip, length); }
+        else ours(length > 0 ? "the game would not play it" : "she does not have that animation");
+    } else if (openStep_ == 2 && now - openAt_ >= 350) {   // does she?
+        openStep_ = 3; const uint64_t clip = ClipOf(hers), thing = ClipOf(opening_.thing);
+        Log("open: now she plays %016llx, the thing %016llx", (unsigned long long)clip, (unsigned long long)thing);
+        if (openBody_ && clip != opening_.bodyClip) { openBody_ = false; openHold_ = now + 1800; ours("it did not begin"); }
+    } else if (openStep_ == 3 && now >= openHold_) {
+        openStep_ = 0; static const uintptr_t stop = NativeByName("stop-animating"); uint64_t a[8] = {hers}, r[4] = {};
+        if (openBody_ && ClipOf(hers) == opening_.bodyClip && stop) SafeNative(stop, 1, a, r);
+        const auto end = Read<Vec3>(her + offPos_); const auto meant = opening_.fixed ? BodyAt(hers, opening_.bodyClip, opening_.at, 1.f) : std::nullopt;
+        if (end) Log("open: over at %.2f %.2f %.2f, meant to be at %.2f %.2f", end->x, end->y, end->z, meant ? meant->p[0] : 0.f, meant ? meant->p[2] : 0.f);
+    }
+}
+// The story's own Dina, while the game moves our player for a scene or to be helped up (user, 2026-12-25: E at such a place in
+// wat-explore-crossover and nothing more came). Where she is and whether a script has her. Log only.
+// The story's Dina, seen or not. Her looks, her gear, being bumped into and being noticed: nothing else. The older
+// QueueCompanionHidden also sets her script mode, which is the story's own, and shows whatever lies within 1.2 m of her.
+// The game moves characters in memory while they live (twice in 2 s in the help up of log d92a1464), so who is who goes by id.
+static uint32_t IdOf(uintptr_t proc) { return proc ? Read<uint32_t>(proc + 148).value_or(0) : 0; }
+void GameBridge::ShowStoryDina(uintptr_t dina, bool visible, bool news) {
+    const uint64_t id = Fnv1a(ProcessName(dina));
+    uint64_t one[8] = {id}, none[8] = {visible ? 0ull : id}, vis[8] = {id, visible ? 1ull : 0ull}, inv[8] = {id, visible ? 0ull : 1ull}, ret[4] = {};
+    int bodyOf = 0; const uint32_t body = SeenMeshes(dina, &bodyOf);
+    if (!visible && body) { swapBody_ = body; swapBodyOf_ = IdOf(dina); }
+    int ran = SafeNative(BuildRva(0xD54D00), 2, vis, ret);
+    if (visible && swapBodyOf_ == IdOf(dina) && swapBody_) SafeApplyMeshMask(dina, swapBody_, bodyOf);   // the ones she had, not all
+    if (visible) { const uint32_t after = SeenMeshes(dina, &bodyOf); Log("storyswap: her body: meshes %x of %d seen, %x before she was hidden", after, bodyOf, swapBodyOf_ == IdOf(dina) ? swapBody_ : 0u); }
+    if (news) {
+        ran += SafeNative(BuildRva(visible ? 0x632E20 : 0x631C70), 1, one, ret);   // her collider
+        ran += SafeNative(BuildRva(0xC9CC10), 1, none, ret);                       // our player walks through her
+        ran += SafeNative(BuildRva(visible ? 0x633300 : 0x632260), 1, one, ret);   // she notices enemies
+        ran += SafeNative(BuildRva(0x423490), 2, inv, ret);                        // and they her
+        ran += SafeNative(BuildRva(0x421FF0), 2, inv, ret);
+    }
+    RunOnGameFiber([this, dina, visible, news, ran] {
+        const uintptr_t walk = BuildRva(0x1448C10), clone = PlayerProcess(1), own = PlayerProcess(0);
+        const auto mgr = componentTable_ ? Read<uintptr_t>(componentTable_ + 19 * 8) : std::nullopt;
+        if (findBuddyOnFiber() != dina) return;   // another level by now
+        const auto at = Read<Vec3>(dina + offPos_), me = own ? Read<Vec3>(own + offPos_) : std::nullopt, her = clone ? Read<Vec3>(clone + offPos_) : std::nullopt;
+        if (!walk || !mgr || !*mgr || !at || !me) return;
+        OwnerHide oh{}; std::string names; GearShow back{&swapGear_};
+        if (static uint32_t whose = 0; std::exchange(whose, IdOf(dina)) != IdOf(dina) || swapGear_.size() > 512) swapGear_.clear();   // another Dina, other pieces
+        if (attachOwner_.size() > 4096) attachOwner_.clear();
+        oh.names = &names; oh.cache = &attachOwner_; oh.done = &swapGear_;
+        oh.has[0] = oh.has[1] = true; oh.pos[0] = *at; oh.pos[1] = *me;
+        // The clone's jacket, hair and bag are pieces of their own. When she goes on from where the story's Dina ended the two
+        // stand on one spot, and what lies there must not be taken for the other's.
+        std::unordered_set<uintptr_t> cloth; int back1 = 0;
+        for (const uintptr_t p : {own, clone}) {
+            const auto inv = p ? Read<uintptr_t>(p + 11264) : std::nullopt;
+            for (uint32_t i = 0; inv && *inv && i < 48; ++i) {
+                const uintptr_t obj = SafePropObject(*inv, i);
+                if (obj == ~uintptr_t(0)) break;
+                if (!obj) continue;
+                cloth.insert(obj);
+                int t = 0, v = 0;
+                if (p == clone && !visible && SafeMeshCounts(obj, &t, &v) == 1 && v < t && SafeShowMeshes(obj, true) == 1) ++back1;
+            }
+        }
+        oh.others = &cloth;
+        if (static int rows = 0; back1 && rows++ < 40) Log("storyswap: %d pieces of the clone's own were hidden, shown again (%.1f m from the story's Dina)", back1, her ? Distance(*at, *her) : -1.f);
+        if (her) { oh.has[2] = true; oh.pos[2] = *her; }
+        for (uint32_t off : {512u, 528u}) if (const auto r = Read<uintptr_t>(*mgr + off); r && *r) {
+            if (visible) SafeWalk(walk, *mgr, *r, nullptr, &GearShowVisitor, reinterpret_cast<uintptr_t>(&back));
+            else SafeWalk(walk, *mgr, *r, nullptr, &OwnerHideVisitor, reinterpret_cast<uintptr_t>(&oh));
+        }
+        if (visible) {
+            std::string had; char b[32]; int none = 0;
+            for (const auto& [id, mask] : swapGear_) if (mask) { snprintf(b, sizeof b, " %x", mask); had += b; } else ++none;
+            Log("storyswap: her pieces: %d of %zu shown again, %d were not seen before; meshes%s", back.n, swapGear_.size(), none, had.c_str());
+            // Kept: in a help up she is hidden again with the clone beside her, when a piece not known as hers must wait.
+        }
+        if (news) Log("storyswap: the story's Dina %s: %d of 6 orders ran, %d pieces of hers%s", visible ? "shown" : "hidden", ran, visible ? back.n : oh.hid, names.c_str());
+    }, true);
+}
+// The help up, played by the clone in the story Dina's place (core/scenehelp.h; "dina ayuda"). Log d92a1464 gave the order: the
+// game sends each of the two 'play-animation' with a block that names the animation and holds the spot of the world it is tied
+// to. fiber_hook gives the clone the same order in the same moment. Script context, each 60 ms.
+static bool InScenePose(uintptr_t proc) {
+    static const uint64_t once = Fnv1a("s_script-full-body-ap"), loop = Fnv1a("s_script-full-body-loop-ap");
+    const uint64_t s = AnimStateOf(proc); return s == once || s == loop;
+}
+void GameBridge::TickSceneHelp(unsigned long long now, uintptr_t me, uintptr_t dina, uintptr_t clone, bool ours, bool cine, bool scripted) {
+    using Do = SceneHelp::Do;
+    const auto pd = dina ? Read<Vec3>(dina + offPos_) : std::nullopt, pc = clone ? PlaceOf(clone) : std::nullopt, pm = me ? PlaceOf(me) : std::nullopt;
+    if (IdOf(clone) != helpClone_ || IdOf(dina) != helpDina_) {
+        if (help_.Holds()) Log("scenehelp: begun again, another clone or Dina (%u %u, before %u %u)", IdOf(clone), IdOf(dina), helpClone_, helpDina_);
+        help_.Reset(); helpClone_ = IdOf(clone); helpDina_ = IdOf(dina);
+    }
+    const bool can = helpOn_.load() && swapOn_.load() && pd && pc && pm && !cine && !cloneApart_.load() && !help_.Failed() && Distance(*pd, *pm) < 12.f && (ours || help_.Holds());
+    const uintptr_t send = BuildRva(0x156F870);
+    SceneRelayArm(can && send ? dina : 0, can && send ? clone : 0, send);
+    if (const int sent = SceneRelayTake(); sent > 0) help_.Sent(now);
+    else if (sent < 0) { helpOn_ = false; Log("scenehelp: the clone's side had an error, not used again"); }
+    const bool pose = clone && InScenePose(clone);
+    const float d = pd && pc ? Distance(*pd, *pc) : 99.f;
+    const Do what = help_.Update(now, pose, d < 0.8f, SwapScene(), scripted);
+    helping_ = help_.Holds();
+    if (what != Do::None) Log("scenehelp: %s (in the pose %d, %.2f m from the story's Dina, state %016llx)", what == Do::ShowPartner ? "the clone plays the part, she is the one shown" :
+        what == Do::ShowStory ? "the clone does not play it, the story's Dina is shown" : "over", pose, d, static_cast<unsigned long long>(PlayerStateOf(clone)));
+    if (what == Do::ShowPartner && dina) { ShowStoryDina(dina, false, false); QueuePlayerShow(1, true); helpHideAt_ = now; }
+    if (what == Do::ShowStory && dina && SwapScene()) { ShowStoryDina(dina, true, false); QueuePlayerShow(1, false); }
+    if ((what == Do::ShowStory || what == Do::Over) && pose) {
+        static const uintptr_t stop = NativeByName("stop-animating");
+        uint64_t a[8] = {Fnv1a("player-2")}, r[4] = {};
+        Log("scenehelp: her animation stopped: %d", stop ? SafeNative(stop, 1, a, r) : -1);
+    }
+    if (help_.Shown() && dina && now - helpHideAt_ > 1000) { ShowStoryDina(dina, false, false); helpHideAt_ = now; }   // a piece that came later
+    if (help_.Shown() && clone) {   // she is the one to be seen: whatever else hid her, whole again
+        int total = 0; static int fixes = 0;
+        if (const uint32_t seen = SeenMeshes(clone, &total); !seen && total) { if (fixes++ < 40) Log("scenehelp: the clone was hidden while she plays the part, shown again"); QueuePlayerShow(1, true); }
+    }
+    // How the scene goes, twice a second: the three of them.
+    static unsigned long long rowAt = 0; static int rows = 0;
+    if ((help_.Holds() || SwapScene()) && !cine && now - rowAt >= 500 && rows < 300 && pd && pm) {
+        rowAt = now; ++rows;
+        Log("scenehelp: dina %016llx at %.2f %.2f %.2f; clone %016llx (%016llx) at %.2f %.2f %.2f, %.2f m apart; we %016llx at %.2f %.2f %.2f", static_cast<unsigned long long>(AnimStateOf(dina)), pd->x, pd->y, pd->z,
+            static_cast<unsigned long long>(clone ? AnimStateOf(clone) : 0), static_cast<unsigned long long>(clone ? PlayerStateOf(clone) : 0), pc ? pc->x : 0.f, pc ? pc->y : 0.f, pc ? pc->z : 0.f, d,
+            static_cast<unsigned long long>(AnimStateOf(me)), pm->x, pm->y, pm->z);
+    }
+}
+void GameBridge::TickStorySwap(unsigned long long now, uint64_t own) {
+    using Show = StorySwap::Show;
+    const bool on = swapOn_.load();
+    if ((!on && swap_.Now() == Show::Both && !help_.Holds()) || now - swapLookAt_ < 60) return;
+    swapLookAt_ = now;
+    const uintptr_t me = PlayerProcess(0), clone = PlayerProcess(1);
+    uintptr_t dina = findBuddyOnFiber();
+    if (dina && (dina == me || dina == clone || Lower(ProcessName(dina)) != "dina")) dina = 0;
+    const auto at = dina ? Read<Vec3>(dina + offPos_) : std::nullopt;
+    const auto mine = me ? PlaceOf(me) : std::nullopt;
+    bool scripted = false;
+    if (dina) { uint64_t a[8] = {Fnv1a(ProcessName(dina))}, r[4] = {}; scripted = SafeNative(BuildRva(0x63C270), 1, a, r) && (r[0] & 0xFF); }
+    // Far from us and by herself she may do as the story likes, unseen.
+    const bool ours = own == Fnv1a("ScriptMove") || own == Fnv1a("Script") || own == Fnv1a("Investigate");
+    const float d = at && mine ? Distance(*at, *mine) : 99.f;
+    const bool cine = InCinematic(), news = swap_.Update(now, on, clone && !cloneApart_.load(), at && mine, cine, swap_.Helps(scripted, ours, d));
+    static bool wasScripted = false; static int rows = 0;
+    if (scripted != wasScripted && rows++ < 120) Log("storyswap: a scripted move of hers %s, %.1f m from us, our state %016llx, cutscene %d", scripted ? "begins" : "is over", d, static_cast<unsigned long long>(own), cine);
+    wasScripted = scripted;
+    const Show show = swap_.Now();
+    swapShown_ = static_cast<int>(show);
+    if (news) {
+        Log("storyswap: %s (on %d, clone %d, story's Dina %d, cutscene %d, scripted %d, %.1f m from us, our state %016llx)", show == Show::Story ? "the story's Dina has her part, the clone is hidden" :
+            show == Show::Partner ? "the clone is shown, the story's Dina is hidden" : "both are shown", on, clone != 0, dina != 0, cine, scripted, d, static_cast<unsigned long long>(own));
+        if (dina) ShowStoryDina(dina, show != Show::Partner, true);
+        if (clone) QueuePlayerShow(1, show != Show::Story);
+        if (swap_.Ended() && scripted) Log("storyswap: she still waits for us there, the clone stays where she is");
+        else if (swap_.Ended() && clone && at) {   // the clone goes on from where she ended
+            const auto q = Read<Quat>(dina + offRot_); const float yaw = q ? YawFromQuat(*q) : 0.f; const Vec3 to = *at;
+            { std::lock_guard lk(swapMu_); swapEnd_ = to; }
+            RunOnGameFiber([this, clone, to, yaw] {
+                if (PlayerProcess(1) != clone) return;
+                cloneFixAt_ = GetTickCount64(); { std::lock_guard lk(cloneMu_); move_.Reset(); }
+                const auto her = PlaceOf(clone);
+                const bool there = her && Distance(*her, to) < 0.6f;   // she played the part herself
+                Log("storyswap: the clone goes on from %.1f %.1f %.1f: %s", to.x, to.y, to.z, there ? "she is there" : engineTeleport(clone, to, yaw) ? "sent" : "FAILED");
+            }, true);
+        }
+        swapAt_ = now;
+    } else if (show == Show::Partner && dina && (IdOf(dina) != swapDina_ || now - swapAt_ > 1000)) {   // a new one after a load, or a piece that came later
+        ShowStoryDina(dina, false, IdOf(dina) != swapDina_); swapAt_ = now;
+    } else if (show == Show::Story && clone && IdOf(clone) != swapClone_ && !help_.Shown()) QueuePlayerShow(1, false);
+    TickSceneHelp(now, me, dina, clone, ours, cine, scripted);
+    swapDina_ = IdOf(dina); swapClone_ = IdOf(clone);
+}
+// Our own states, view and command groups around things like a note (log 4a35a9d7), and whether the view was left behind.
+void GameBridge::WatchOwnView(unsigned long long now, uintptr_t me, uint64_t own) {
+    static uint64_t was = 0; static unsigned long long rowAt = 0; static int rows = 0; static std::string groups;
+    const auto at = me ? PlaceOf(me) : std::nullopt; float q[4]; Vec3 view;
+    if (!at || !CamLocatorHookInstall(BuildRva(0x1B1A020)) || !OwnCameraRotation(q, &view)) return;
+    if (viewStuck_.Update(now, view, *at, InCinematic())) {
+        viewStuckNews_ = true;
+        Log("ownview: STUCK, the view stays at %.2f %.2f %.2f and we are at %.2f %.2f %.2f, state %016llx; groups%s", view.x, view.y, view.z, at->x, at->y, at->z, static_cast<unsigned long long>(own), CommandGroupsOn().c_str());
+    }
+    if (rows >= 700) return;
+    if (own != was) {
+        const Vec3 z = LocatorZ(q); ++rows;
+        Log("ownstate: %016llx -> %016llx at %.2f %.2f %.2f, view %.2f m off, yaw %.2f", static_cast<unsigned long long>(was), static_cast<unsigned long long>(own), at->x, at->y, at->z, Distance(view, *at), std::atan2(z.x, z.z));
+        was = own;
+    }
+    if (now - rowAt > 500) if (std::string g = CommandGroupsOn(); g != groups) { rowAt = now; ++rows; groups = std::move(g); Log("groups: (ours/hers/left out)%s", groups.c_str()); }
+}
+void GameBridge::FreeOwnView() {
+    RunInScriptContext([] {
+        Log("ownview: asked to let go; groups%s", CommandGroupsOn().c_str());
+        for (const char* n : {"force-player-enter-inspect", "player-investigate-make-readable", "camera-disable", "camera-disable-all", "camera-abandon-all"}) if (const uintptr_t fn = NativeByName(n)) LogCodeOnce(n, fn, 1024);
+        const uintptr_t fn = NativeByName("camera-disable-all"); uint64_t argv[8] = {}, ret[4] = {};
+        Log("ownview: camera-disable-all: %s", !fn ? "not there" : SafeNative(fn, 0, argv, ret) ? "ran" : "FAULTED");
+    });
+}
+void GameBridge::WatchStoryPartner(unsigned long long now, uint64_t own) {
+    const bool on = own == Fnv1a("ScriptMove") || own == Fnv1a("Script") || own == Fnv1a("Investigate");
+    static uint64_t was = 0; static unsigned long long at = 0; static int rows = 0;
+    const bool news = own != was && (on || was == Fnv1a("ScriptMove") || was == Fnv1a("Script") || was == Fnv1a("Investigate"));
+    was = own;
+    if ((!news && !(on && now - at > 1000)) || rows >= 200) return;
+    at = now; ++rows;
+    const auto name = [](uint64_t s) { return s == Fnv1a("ScriptMove") ? "ScriptMove" : s == Fnv1a("Script") ? "Script" : s == Fnv1a("Investigate") ? "Investigate" : "over"; };
+    const uintptr_t me = PlayerProcess(0), her = PlayerProcess(1), buddy = findBuddyOnFiber();
+    const auto pm = me ? PlaceOf(me) : std::nullopt, ph = her ? PlaceOf(her) : std::nullopt;
+    const auto pb = buddy && buddy != me && buddy != her ? Read<Vec3>(buddy + offPos_) : std::nullopt;
+    if (!pm) return;
+    if (!pb) { Log("storypartner: %s at %.1f %.1f %.1f, no companion of the story; the clone %.1f m off", name(own), pm->x, pm->y, pm->z, ph ? Distance(*pm, *ph) : -1.f); return; }
+    uint64_t a[8] = {Fnv1a(ProcessName(buddy))}, r[4] = {}, b[4] = {};
+    const bool scripted = SafeNative(BuildRva(0x63C270), 1, a, r) && (r[0] & 0xFF);
+    const bool pack = SafeNative(BuildRva(0x636280), 1, a, b) && b[0];
+    Log("storypartner: %s at %.1f %.1f %.1f, '%s' %.1f m off (%.1f %.1f %.1f), scripted %d, in an action pack %d; the clone %.1f m from us, %.1f m from her", name(own), pm->x, pm->y, pm->z, ProcessName(buddy).c_str(),
+        Distance(*pm, *pb), pb->x, pb->y, pb->z, scripted, pack, ph ? Distance(*pm, *ph) : -1.f, ph ? Distance(*pb, *ph) : -1.f);
+}
+uint64_t GameBridge::OwnNear() const { return GetTickCount64() - ownNearAt_.load() < 1500 ? ownNear_.load() : 0; }
+// The door in front of her, used by her. As read in the game's code:
+//   get-closest-enabled-interactable <metres> <lowest> <highest>   around the player asked about, 0 = none
+//   interact-with <thing> <who> <nobody?>        request-interact <thing> <who> ...
+// player-enter-ladder <value> <point>: finds a ladder at the point (vf+0x178 of the part at player+0x3230) and, only with one,
+// puts "the player" on it. With no point the game takes one above and ahead of the player's feet. v8.14 gave it the feet: it
+// found nothing until she touched the ladder, and then put her on it 1.2 m too low, under the floor (17:52:02). How far above
+// and ahead, and what the value is when nobody says, are read from that code.
+void GameBridge::AskLadder(uintptr_t p1, int way) {
+    static const uintptr_t enter = NativeByName("player-enter-ladder");
+    static bool off = false, once = false;
+    static float up = 1.25f, ahead = 0.5f, value = 1.5f;
+    if (off || !enter || PlayerProcess(1) != p1) return;
+    const auto her = PlaceOf(p1);
+    if (!her) return;
+    if (!once) {   // read only
+        once = true;
+        const auto part = Read<uintptr_t>(p1 + 0x3230), table = part && *part ? Read<uintptr_t>(*part) : std::nullopt;
+        const uintptr_t fn = table ? Read<uintptr_t>(*table + 0x178).value_or(0) : 0;
+        const auto constant = [fn](uint32_t at, uint32_t lead, uint32_t size) -> std::optional<float> {   // the float an instruction loads
+            const auto head = Read<uint32_t>(fn + at); const auto disp = Read<int32_t>(fn + at + size - 4);
+            return head && *head == lead && disp ? Read<float>(fn + at + size + *disp) : std::nullopt;
+        };
+        if (fn) {
+            const auto u = constant(0xF6, 0xB841E2C4, 9), a = constant(0xFF, 0xB859E2C4, 9), v = constant(0x19B, 0x0510FAC5, 8), r = constant(0x144, 0x1510FAC5, 8);
+            const bool sane = u && a && *u > 0.f && *u < 2.5f && *a >= 0.f && *a < 2.f;
+            if (sane) { up = *u; ahead = *a; if (v && std::fabs(*v) <= 10.f) value = *v; }
+            Log("ladder: the game looks %.2f m above and %.2f m ahead, within %.2f, value %.2f: %s", u.value_or(-99.f), a.value_or(-99.f), r.value_or(-99.f), v.value_or(-99.f), sane ? "used" : "not usable, 1.25 and 0.50 then");
+        }
+    }
+    Vec3 at; float yaw;
+    { std::lock_guard lk(cloneMu_); at = move_.Rung(way); yaw = move_.RungYaw(way); }
+    const Vec3 to = LadderPoint(at, yaw, up, ahead);
+    alignas(16) float point[4] = {to.x, to.y, to.z, 1.f};
+    uint64_t argv[8] = {}, ret[4] = {};
+    std::memcpy(&argv[0], &value, 4); argv[1] = reinterpret_cast<uint64_t>(point);
+    SetPlayerOverride(p1);
+    const int ran = SafeNative(enter, 2, argv, ret);
+    SetPlayerOverride(0);
+    off = !ran;
+    Log("ladder: asked for her %s: at %.2f %.2f %.2f, she is at %.2f %.2f %.2f: %s", way == 2 ? "where the partner is on it" : "where the partner took it", to.x, to.y, to.z, her->x, her->y, her->z, ran ? "ran" : "FAULTED, left alone from now on");
+}
+void GameBridge::AskDoor(uintptr_t p1, int way) {
+    static const uintptr_t closest = NativeByName("get-closest-enabled-interactable"), now = NativeByName("interact-with"), ask = NativeByName("request-interact");
+    const uintptr_t f = way == 1 ? now : ask;
+    if (doorFaults_ || !closest || !f || PlayerProcess(1) != p1) return;
+    const float range[3] = {1.8f, -1.f, 2.2f};
+    uint64_t argv[8] = {}, ret[4] = {};
+    for (int i = 0; i < 3; ++i) std::memcpy(&argv[i], &range[i], 4);
+    const uint64_t named = partnerDoor_.load();   // the partner says which one: around her the game finds none (2026-12-25 16:12:24)
+    SetPlayerOverride(p1);
+    const int found = named ? 1 : SafeNative(closest, 3, argv, ret);
+    const uint64_t thing = named ? named : found ? ret[0] : 0;
+    if (static bool once = false; thing && !once) {   // read only: what the two natives call on the door itself, and the ladder ones
+        once = true;
+        const uintptr_t proc = enemyProcess(thing);
+        const auto part = proc ? Read<uintptr_t>(proc + 0x4A8) : std::nullopt;
+        const auto table = part && *part ? Read<uintptr_t>(*part) : std::nullopt;
+        if (table) for (const int at : {0x10, 0x30}) if (const auto fn = Read<uintptr_t>(*table + at)) LogCodeOnce(at == 0x10 ? "door-vf-10" : "door-vf-30", *fn, 2048);
+        for (const char* n : {"player-enter-ladder", "player-force-ladder-climb-up", "interactable-enabled?"}) if (const uintptr_t fn = NativeByName(n)) LogCodeOnce(n, fn, 1024);
+    }
+    int ran = 0;
+    if (thing) { uint64_t a[8] = {thing, Fnv1a("player-2")}, r[4] = {}; ran = SafeNative(f, 2, a, r); }
+    SetPlayerOverride(0);
+    doorFaults_ += !found || (thing && !ran);
+    Log("door: %s: %s %016llx: %s", way == 1 ? "interact-with" : "request-interact", named ? "the partner's door" : "the closest thing to her is", (unsigned long long)thing, !found ? "FAULTED" : !thing ? "nothing to use" : ran ? "asked for her" : "FAULTED");
+}
+// The game shows what to press beside whoever holds an enemy, or could hit or grab one. On the clone that is the partner's to
+// see, not ours. The game's two switches take nothing, are one for all, and count for one frame only. v8.5 to v8.7 asked for
+// them from TickCombat, every second or third frame, and the prompts stayed. Now they are asked for in every frame.
+void GameBridge::HidePrompts() {
+    GameBridge* b = g_updateBridge;
+    if (!b) return;
+    static const uintptr_t natives[2] = {NativeByName("player-suppress-meatshield-hud"), NativeByName("player-block-melee-prompts")};
+    const auto now = GetTickCount64();
+    // The cameras of a blow, while it is only she who strikes. By their code they are switches like the two above.
+    static const char* const names[3] = {"disable-melee-animated-cameras", "melee-camera-disable", "disable-melee-camera-npc-focus"};
+    static uintptr_t cams[3] = {OneFrameSwitch(names[0]) ? NativeByName(names[0]) : 0, OneFrameSwitch(names[1]) ? NativeByName(names[1]) : 0, OneFrameSwitch(names[2]) ? NativeByName(names[2]) : 0};
+    if (now < b->blowViewUntil_) for (int i = 0; i < 3; ++i) if (cams[i]) {
+        uint64_t argv[8] = {}, ret[4] = {};
+        if (!SafeNative(cams[i], 0, argv, ret)) { cams[i] = 0; Log("blowview: %s FAULTED, left alone from now on", names[i]); }
+    }
+    for (int i = 0; i < 2; ++i) {
+        PromptHide& h = b->promptHide_[i];
+        if (!natives[i] || h.off || now >= h.until) continue;
+        uint64_t argv[8] = {}, ret[4] = {};
+        if (SafeNative(natives[i], 0, argv, ret)) ++h.asked;
+        else { h.off = true; Log("hideprompt: %s FAULTED, left alone from now on", i ? "blow" : "hold"); }
+    }
+    b->DownFrame();
+}
+// Down and up. Which of the game's calls to use, what they take and in which order is learned from Twelve Weeks by Kellie -
+// https://github.com/kelliex3/Twelve-Weeks (GPL-3.0; see NOTICE), tools/ext/t2r-ext.c feature_downed, downed_set, revived_recv.
+namespace {
+bool DownCall(const char* name, int argc = 0, uint64_t a = 0, uint64_t b = 0, uint64_t* out = nullptr) {
+    static std::mutex mu; static std::map<std::string, uintptr_t> fns;
+    uintptr_t fn; {
+        std::lock_guard lk(mu);
+        auto f = fns.find(name);
+        if (f == fns.end()) { f = fns.emplace(name, NativeByName(name)).first; Log("downed: %s: %s", name, f->second ? "found" : "NOT in this game"); }
+        fn = f->second;
+    }
+    if (!fn) return false;
+    uint64_t argv[8] = {a, b}, ret[4] = {};
+    if (!SafeNative(fn, argc, argv, ret)) { std::lock_guard lk(mu); fns[name] = 0; Log("downed: %s FAULTED, left alone from now on", name); return false; }
+    if (out) *out = ret[0];
+    return true;
+}
+uint64_t FloatArg(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
+float OwnHealthNow() {   // a whole number in this build, a float in others
+    uint64_t r = 0; if (!DownCall("get-player-health", 0, 0, 0, &r)) return -1.f;
+    const uint32_t lo = uint32_t(r); float f; std::memcpy(&f, &lo, 4);
+    return lo > 0x10000 && f > 0.0001f && f < 100000.f ? f : float(int32_t(lo));
+}
+const uint64_t kOwnSid = Fnv1a("player"), kHerSid = Fnv1a("player-2");
+void CannotDie(uint64_t who, bool on) { DownCall("character-set-invincibility-cannot-die-threshold", 2, who, FloatArg(on ? 1.f : -1.f)); }
+const char* const kReachOut = "ellie-scav-tense-crouch-pickup-0cm-right-arm--move-fw-part--gesture";   // the hand that reaches down, of the game itself
+}
+float GameBridge::OwnHealth() const { return GetTickCount64() - downHpAt_ < 600 ? downHp_.load() : -1.f; }
+void GameBridge::OrderDown(const DownOrders& o) {
+    const auto now = GetTickCount64();
+    { std::lock_guard lk(downMu_); const int keep = downNow_.health; downNow_ = o; if (!o.health) downNow_.health = keep; downAt_ = now; }
+    if (downQueued_ && now - downAsk_ < 2000) return;
+    if (!o.health && !o.die && now - downAsk_ < 50) return;
+    downAsk_ = now; downQueued_ = true;
+    RunInScriptContext([this, now] {
+        downQueued_ = false;
+        if (GetTickCount64() - now > 1500) return;   // from before a load
+        DownOrders d; { std::lock_guard lk(downMu_); d = downNow_; downNow_.health = 0; }
+        DownScript(d);
+    });
+}
+void GameBridge::DownFrame() {
+    DownOrders d; { std::lock_guard lk(downMu_); if (GetTickCount64() - downAt_ > 300) return; d = downNow_; }
+    if (d.guard) DownCall("set-player-cannot-die");
+    if (d.reach || d.down) DownCall("disable-interact-one-frame");
+    static const uint64_t camera = Fnv1a("camera"), move = Fnv1a("move");
+    if (d.down) {
+        DownCall("player-fake-health-percent", 1, FloatArg(0.01f));
+        DownCall("player-disable-unholstering"); DownCall("player-disable-auto-stand-up");
+        DownCall("joypad-disable-all-commands-except", 2, camera, move);
+        DownCall("joypad-set-stick-scale", 2, move, FloatArg(0.85f));
+    } else if (d.helping) DownCall("joypad-disable-all-commands-except", 2, camera, camera);
+}
+// What a body does in these moments is shown with animations of our own; the game's lying and crouching stay beneath them, for where
+// it can go and what can hit it. False: this body cannot show them, so the game's own have to do.
+bool GameBridge::ShowDown(unsigned index, uintptr_t me, uintptr_t other, bool down, bool helping, bool dead, float done, bool cared) {
+    DownShow& s = downShow_[index]; const auto now = GetTickCount64(); bodypose::Order o;
+    const auto pos = Read<Vec3>(me + offPos_); const auto q = Read<Quat>(me + offRot_); if (!pos || !q) return false;
+    const float yaw = YawFromQuat(*q);
+    if (down != s.down) { s.down = down; s.lay = down && PlayerStanceOf(me) == 2; s.upUntil = down || dead ? 0 : now + 2200; s.at = 0; s.speed = 0; }
+    if (s.at && now > s.at && now - s.at < 500) {   // the way it crawls, along where it looks
+        const float dt = float(now - s.at) / 1000.f, v = ((pos->x - s.pos.x) * std::sin(yaw) + (pos->z - s.pos.z) * std::cos(yaw)) / dt;
+        if (std::fabs(v) < 6) s.speed += (v - s.speed) * std::min(1.f, dt * 7);
+    }
+    s.pos = *pos; s.at = now;
+    if (const auto at = other ? Read<Vec3>(other + offPos_) : std::nullopt) { const float dx = at->x - pos->x, dz = at->z - pos->z; o.away = std::sqrt(dx * dx + dz * dz); o.turn = o.away < 0.15f ? 0 : std::remainder(std::atan2(dx, dz) - yaw, 6.2831853f) * 57.29578f; if (const auto r = Read<Quat>(other + offRot_)) o.face = std::remainder(YawFromQuat(*r) - yaw, 6.2831853f) * 57.29578f; }
+    o.speed = s.speed;
+    if (dead) o.what = bodypose::Order::None;
+    else if (down) { o.what = bodypose::Order::Down; o.lay = s.lay; o.cared = cared; }
+    else if (now < s.upUntil) o.what = bodypose::Order::Up;
+    else if (helping) { o.what = bodypose::Order::Helping; o.done = done; }
+    const bool can = OwnPoseTick(index, BuildRva(0x411A510), me, o);
+    if (can && OwnPoseShown(index) && now - s.rowAt >= 1000) {   // where the joints really are, to hold against what was meant
+        s.rowAt = now; static const uintptr_t joint = NativeByName("get-joint-position"); static int rows = 0, bad = 0; std::string out;
+        if (joint && bad < 5 && rows++ < 200) {
+            for (const char* n : {"pelvis", "headb", "l_wrist", "r_wrist", "l_knee"}) {
+                uint64_t argv[8] = {index ? kHerSid : kOwnSid, Fnv1a(n)}, ret[4] = {}; const auto v = SafeNative(joint, 2, argv, ret) && ret[0] ? Read<Vec3>(ret[0]) : std::nullopt;
+                if (!v) { ++bad; break; }
+                const float x = v->x - pos->x, z = v->z - pos->z; char b[96]; snprintf(b, sizeof b, " %s %.2f/%.2f/%.2f", n, x * std::cos(yaw) - z * std::sin(yaw), v->y - pos->y, x * std::sin(yaw) + z * std::cos(yaw)); out += b;
+            }
+            Log("ownpose: body %u in the game (left/up/ahead):%s, stance %d", index, out.c_str(), PlayerStanceOf(me));
+        }
+    }
+    return can;
+}
+void GameBridge::DownScript(const DownOrders& asked) {
+    const auto now = GetTickCount64();
+    const uintptr_t me = PlayerProcess(0), her = PlayerProcess(1);
+    if (!me) return;
+    DownOrders d = asked;
+    // In the game's own death already: no health, no lying down, that is for nobody to undo (log 93a32ffb).
+    if (PlayerStateOf(me) == kStateDeath) { if (!downDying_) Log("downed: the game is in its own death, health %.0f: left alone", OwnHealthNow()); downDying_ = true; d.guard = d.down = d.helping = d.standing = d.die = false; d.health = 0; } else downDying_ = false;
+    static bool told = false;
+    if (!told) {
+        told = true;
+        for (const char* n : {"set-player-cannot-die", "character-set-invincibility-cannot-die-threshold", "set-player-health", "kill-player", "player-force-prone", "player-already-dead?"}) if (const uintptr_t fn = NativeByName(n)) LogCodeOnce(n, fn, 320);
+    }
+    float hp = OwnHealthNow();
+    if (d.guard != downGuardWas_ || (d.guard && now - downGuardAt_ > 2000)) {
+        if (d.guard != downGuardWas_) Log("downed: a deadly blow now %s (health %.0f)", d.guard ? "knocks down" : "kills", hp);
+        downGuardWas_ = d.guard; downGuardAt_ = now; CannotDie(kOwnSid, d.guard);
+    }
+    if (d.guard && hp >= 0 && hp < 1.f) { Log("downed: health %.1f while it must not die, put at 1", hp); DownCall("set-player-health", 1, 1); hp = 1.f; }   // at 0 it counts as dead
+    if (d.health) { DownCall("set-player-health", 1, uint64_t(d.health)); const float was = hp; hp = OwnHealthNow(); Log("downed: health %.0f -> %.0f (asked %d)", was, hp, d.health); }
+    if (d.die && now - downKillAt_ > 300) {
+        downKillAt_ = now; CannotDie(kOwnSid, false); downGuardWas_ = false;
+        DownCall("set-player-health", 1, 0); const bool ran = DownCall("kill-player"); hp = OwnHealthNow();
+        Log("downed: the game's own death: %s, health %.0f", ran ? "asked" : "FAILED", hp);
+    }
+    downHp_ = hp; downHpAt_ = now;
+    const bool ownShown = ShowDown(0, me, her, d.down, d.helping, d.die, d.done, d.herHelps), herShown = her && ShowDown(1, her, me, d.herDown, d.herHelps, d.herDead, d.herDone, d.helping);
+    if (d.down != downWas_) {
+        downWas_ = d.down; downSince_ = now; downProneAt_ = 0;
+        if (d.down) DownCall("holster-player-weapon-instantly", 2);
+        Log("downed: our player %s, stance %d", d.down ? "goes down" : "is up", PlayerStanceOf(me));
+    }
+    if (d.down && PlayerStanceOf(me) != 2 && now - downProneAt_ > 400) {   // a drop off a ledge may take it out of lying for a moment
+        downProneAt_ = now; const bool ran = DownCall("player-force-prone");
+        static int rows = 0; if (rows++ < 40) Log("downed: lie down: %s, stance %d, state %016llx", ran ? "asked" : "FAILED", PlayerStanceOf(me), static_cast<unsigned long long>(PlayerStateOf(me)));
+    }
+    if (d.standing && PlayerStanceOf(me) != 0) DownCall("player-force-stand");
+    if (d.helping) {
+        if (PlayerStanceOf(me) == 0) { downCrouched_ = true; DownCall("player-force-crouch"); }
+        downStandUp_ = now + 1500;
+    } else if (downCrouched_) {   // it was us who made it crouch, so it stands up again too (video of v8.34: it stayed down)
+        const int st = PlayerStanceOf(me);
+        if (d.down || d.die || st == 0 || now >= downStandUp_) { Log("downed: our player after helping: stance %d", st); downCrouched_ = false; }
+        else DownCall("player-force-stand");
+    }
+    // The game's own hand that reaches down, for a body that cannot show ours: while helping, begun again as it ends.
+    const auto reach = [&](bool on, bool& was, const char* who) { static unsigned long long next[2] = {}; auto& n = next[who[6] != 0]; if (on && (!was || now >= n)) { n = now + 1400; QueuePlayGesture(who, Fnv1a(kReachOut)); } was = on; };
+    reach(d.helping && !ownShown, downHelpWas_, "player"); if (her) reach(d.herHelps && !herShown, downHerHelpWas_, "player-2");
+    if (!her) { downHerGuardWas_ = downHerWas_ = false; return; }
+    // Her: whether she dies is for the other PC to say.
+    if (d.herGuard != downHerGuardWas_ || (d.herGuard && now - downHerGuardAt_ > 2000)) { downHerGuardWas_ = d.herGuard; downHerGuardAt_ = now; CannotDie(kHerSid, d.herGuard); }
+    if (d.herDown != downHerWas_) { downHerWas_ = d.herDown; downHerProneAt_ = 0; if (!d.herDown) { downHerStand_ = now + 1200; quietBUntil_ = now + 1500; }   // what we hear of the partner may still say lying
+         Log("downed: the clone %s, stance %d", d.herDown ? "goes down" : "gets up", PlayerStanceOf(her)); }
+    const int stance = PlayerStanceOf(her);
+    if (d.herDown) {
+        quietBUntil_ = now + 500;   // no B from the stance copy: this does it
+        if (stance != 2 && now - downHerProneAt_ > 400) {
+            downHerProneAt_ = now; SetPlayerOverride(her); const bool ran = DownCall("player-force-prone"); SetPlayerOverride(0);
+            static int rows = 0; if (rows++ < 40) Log("downed: the clone, lie down: %s, stance %d -> %d", ran ? "asked" : "FAILED", stance, PlayerStanceOf(her));
+        }
+    } else if (now < downHerStand_ && stance == 2) { SetPlayerOverride(her); DownCall("player-force-stand"); SetPlayerOverride(0); }
+}
+// Whether the switches are on when our own player is updated: the proof that asking for them works.
+void GameBridge::WatchPrompts() {
+    static const uintptr_t at[2] = {PromptSwitch("player-suppress-meatshield-hud"), PromptSwitch("player-block-melee-prompts")};
+    const auto now = GetTickCount64();
+    for (int i = 0; i < 2; ++i) if (at[i] && now < promptHide_[i].until) { ++promptHide_[i].frames; if (Read<uint8_t>(at[i]).value_or(0)) ++promptHide_[i].on; }
+}
+// The one for blows is left alone while an enemy is near our own player, who needs to see theirs.
+void GameBridge::HideBlowPrompt(unsigned long long now, uint64_t ownState, uintptr_t p0, uintptr_t p1) {
+    if (now >= blowPromptNext_) {   // who is near whom: ten times a second
+        blowPromptNext_ = now + 100;
+        const auto me = Read<Vec3>(p0 + offPos_), her = Read<Vec3>(p1 + offPos_);
+        std::vector<std::pair<uint64_t, uint64_t>> known; { std::lock_guard lk(fireGuardMu_); known.assign(enemyProcs_.begin(), enemyProcs_.end()); }
+        bool mine = !me || !her || ownState == kStateMelee || HoldsSomebody(ownState), hers = false;
+        if (!mine) for (const auto& [proc, sid] : known) {
+            const auto at = Read<Vec3>(static_cast<uintptr_t>(proc) + offPos_);
+            if (!at || !EnemyPlace::Finite(*at)) continue;
+            const bool a = Distance(*at, *me) < 4.f, b = Distance(*at, *her) < 5.f;
+            if ((a || b) && NativeAlive(sid)) { mine |= a; hers |= b; }
+        }
+        const bool hide = hers && !mine;
+        static int rows = 0;
+        if (hide != blowPromptHide_ && rows++ < 30) Log("blowprompt: %s", hide ? "she is by an enemy and we are not: hidden" : mine ? "left alone, an enemy is near us" : "nobody near her");
+        blowPromptHide_ = hide;
+    }
+    if (blowPromptHide_) promptHide_[1].until = now + 150;
+}
+// Her blows must not touch our view. Says how much it turned and how far the camera was from us, during them and before.
+void GameBridge::WatchBlowView(unsigned long long now, uintptr_t p0, bool on) {
+    if (on) blowViewUntil_ = now + 150;
+    float q[4]; Vec3 at; const auto me = Read<Vec3>(p0 + offPos_);
+    if (me && CamLocatorHookInstall(BuildRva(0x1B1A020)) && OwnCameraRotation(q, &at)) {
+        const Vec3 z = LocatorZ(q); const float yaw = std::atan2(z.x, z.z), off = Distance(at, *me);
+        BlowView& v = blowView_[on];
+        if (on != blowViewOn_) { if (on) v = {}; else SayBlowView(); blowViewOn_ = on; blowView_[on] = {}; blowView_[on].from = now; blowView_[on].yaw = yaw; }
+        else if (!on && now - v.from > 2000) { v = {}; v.from = now; v.yaw = yaw; }   // before: the last two seconds
+        v.turned += std::fabs(std::remainder(yaw - v.yaw, 6.2831853f)); v.yaw = yaw;
+        v.least = std::min(v.least, off); v.most = std::max(v.most, off); v.until = now;
+    }
+}
+void GameBridge::SayBlowView() {
+    static int rows = 0; if (rows++ >= 60) return;
+    const BlowView &a = blowView_[1], &b = blowView_[0];
+    Log("blowview: her blows, %llu ms: our view turned %.2f rad, camera %.2f to %.2f m from us (before, %llu ms: %.2f rad, %.2f to %.2f m)",
+        a.until - a.from, a.turned, a.least, a.most, b.until - b.from, b.turned, b.least, b.most);
+}
+// What her blow is at, as "meleefoe:" says it of our own.
+void GameBridge::TraceCloneBlow(uint64_t state, uint64_t action) {
+    static const uintptr_t natives[3] = {NativeByName("get-current-melee-target"), NativeByName("get-current-melee-defender"), NativeByName("get-current-melee-attack")};
+    uint64_t now[4] = {state == kStateMelee ? action : 0};
+    if (state == kStateMelee) for (int i = 0; i < 3; ++i) { uint64_t argv[8] = {Fnv1a("player-2")}, ret[4] = {}; if (natives[i] && SafeNative(natives[i], 1, argv, ret)) now[i + 1] = ret[0]; }
+    if (!std::memcmp(now, cloneBlowSeen_, sizeof now)) return;
+    std::memcpy(cloneBlowSeen_, now, sizeof now);
+    static int rows = 0;
+    if (rows++ < 200) Log("cloneblow: %s action %016llx target %llx defender %llx attack %llx", state == kStateMelee ? "in" : "out", (unsigned long long)now[0], (unsigned long long)now[1], (unsigned long long)now[2], (unsigned long long)now[3]);
+}
 MeleePair::Do GameBridge::CloneBlow(unsigned long long now, uintptr_t p0, uintptr_t p1, uint64_t action, uint8_t seq) {
     using Do = MeleePair::Do;
     std::optional<MeleeFoe> foe; { std::lock_guard lk(combatMu_); foe = partnerFoe_; }
     MeleePair::In in; in.action = action; in.seq = seq;
+    if (partnerBlows_[0] != action) { partnerBlows_[2] = partnerBlows_[1].load(); partnerBlows_[1] = partnerBlows_[0].load(); partnerBlows_[0] = action; }
     if (foe) {
-        in.foe = foe->sid; in.canPair = !pairFaults_ && NativeByName("start-melee-action");
+        if (!BlowCameraHooksInstall()) {   // with somebody in front of her the game would look for a camera she has not
+            static bool said = false; if (!std::exchange(said, true)) Log("meleepair: no blows at an enemy, the blow camera could not be hooked");
+            return Do::Drop;
+        }
+        in.foe = foe->sid; in.canPair = !pairFaults_ && BlendHookInstall() && NativeByName("start-melee-action");
         in.ours = ownFoe_ == foe->sid;
         const uintptr_t e = NativeAlive(foe->sid) ? enemyProcess(foe->sid) : 0;
         const auto at = e ? Read<Vec3>(e + offPos_) : std::nullopt; const auto q = e ? Read<Quat>(e + offRot_) : std::nullopt;
@@ -3712,10 +4731,12 @@ MeleePair::Do GameBridge::CloneBlow(unsigned long long now, uintptr_t p0, uintpt
     in.doing = MeleeActionOf(p1); in.inMelee = lastCloneCombat_.state == kStateMelee; in.holding = HoldsSomebody(lastCloneCombat_.state);
     if (foe && in.here) {
         const auto her = Read<Vec3>(p1 + offPos_); in.reach = her ? Distance(*her, foe->pos) : 0.f;
+        const auto copy = Read<Vec3>(enemyProcess(foe->sid) + offPos_); in.gap = her && copy ? Distance(*her, *copy) : 0.f;
         static const uintptr_t defends = NativeByName("character-in-melee-attack-as-defender?");
         uint64_t argv[8] = {foe->sid}, ret[4] = {};
         in.taken = defends && SafeNative(defends, 1, argv, ret) && (ret[0] & 0xFF);
     }
+    in.landed = foe && cloneHitSid_ == foe->sid && cloneHitAt_ >= combatMeleeAskedAt_;
     quietBUntil_ = GetTickCount64() + 600;   // B in the first moments of a move is a dodge: the clone's grab was gone after 50 ms
     Do what = pair_.Next(now, in);
     const Do asked = what;
@@ -3723,18 +4744,26 @@ MeleePair::Do GameBridge::CloneBlow(unsigned long long now, uintptr_t p0, uintpt
     if (what == Do::Pair) {
         const int took = StartPair(foe->sid, action);
         if (took == 1) pair_.Started(now, foe->sid, action);
-        else what = MeleeSoloAction(action) ? Do::Solo : took == 0 ? Do::Wait : Do::Drop;
+        else what = MeleeSoloAction(action) || MeleeTransfer(action) || meleehits::Begins(action) ? Do::Solo : took == 0 ? Do::Wait : Do::Drop;
     }
     if (what == Do::Already) { if (foe) pair_.Started(now, foe->sid, action); }
     if (what != pairSaid_ || seq != pairSaidSeq_) {
         pairSaid_ = what; pairSaidSeq_ = seq;
         static const char* const names[] = {"wait", "victim brought", "started with its victim", "swing alone", "her own first blow", "left out", "the game took her there itself"};
         const auto her = Read<Vec3>(p1 + offPos_);
-        Log("meleepair: blow #%u %016llx for %016llx: %s%s (here %d, %.2f m and %.2f rad off, %.2f m from her, ours too %d, she is in %016llx%s%s, it is taken %d)", unsigned(seq), (unsigned long long)action, (unsigned long long)in.foe, names[int(what)],
-            asked == Do::Pair && what != Do::Pair ? " after the game refused the pair" : "", int(in.here), in.apart, in.turned, foe && her ? Distance(*her, foe->pos) : 0.f, int(in.ours),
+        Log("meleepair: blow #%u %016llx for %016llx: %s%s (here %d, %.2f m and %.2f rad off, %.2f m from her and ours %.2f m, ours too %d, she is in %016llx%s%s, it is taken %d)", unsigned(seq), (unsigned long long)action, (unsigned long long)in.foe, names[int(what)],
+            asked == Do::Pair && what != Do::Pair ? " after the game refused the pair" : "", int(in.here), in.apart, in.turned, foe && her ? Distance(*her, foe->pos) : 0.f, in.gap, int(in.ours),
             (unsigned long long)in.doing, in.inMelee ? ", melee" : "", in.holding ? ", holding" : "", int(in.taken));
     }
     return what;
+}
+SoloClone GameBridge::ReadSoloClone() {
+    SoloClone c; { std::lock_guard lk(combatMu_); c = soloClone_; }
+    const uintptr_t her = PlayerProcess(1);
+    const auto at = her ? Read<Vec3>(her + offPos_) : std::nullopt;
+    c.present = at && EnemyPlace::Finite(*at) && WorldSpotUsable(*at);
+    if (c.present) c.pos = *at;
+    return c;
 }
 // The bandage (core/healreplay.h).
 void GameBridge::TickHeal(unsigned long long now, uintptr_t p1, const CombatReading& her) {
@@ -3766,6 +4795,7 @@ void GameBridge::TickCombat() {
     if (combatQueued_.exchange(true)) return;
     RunInScriptContext([this] {
         combatQueued_ = false;
+        if (BeingRemoved(CloneProcess()) || BeingRemoved(PlayerProcess(0))) return;   // this may be running inside that (see BeingRemoved)
         unsigned long long now = GetTickCount64();
         uintptr_t p0 = PlayerProcess(0);
         if (!p0) {
@@ -3778,9 +4808,22 @@ void GameBridge::TickCombat() {
         // Sender: our player's state and events, sent in every PlayerState (ReadLocalPlayer).
         CombatReading own = ReadCombatOf(0, p0);
         ReadOwnMelee(p0, own);
+        WatchOwnDoor(now, own.state);
+        if (reachOn_) { WatchReach(now, p0, own.state); WatchOpen(now, p0, own.state); TickReach(now); TickOpen(now); }
+        WatchStoryPartner(now, own.state);
+        WatchOwnView(now, p0, own.state);
+        TickStorySwap(now, own.state);
+        {   // our pose on the clone, when both do the same kind of thing; the rest is as before
+            // Ellie's clips do not exist for Dina's rig (log feac64d3: none of the frames), so alone her own pose makes the whole way:
+            // packed, read, evened out and shown on herself a tenth of a second late.
+            const bool on = copyOn_.load() && !InCinematic(), loop = copyLoop_.load();
+            const uintptr_t her = on ? PlayerProcess(1) : 0;
+            const bool give = her && !helping_.load() && !cloneApart_.load() && !InScenePose(her);
+            AnimCopyTick(on && (!loop || give), give, BuildRva(0x411A510), loop ? 1 : 0, her);
+            copyGiven_ = give;
+        }
         if (now < fieldUntil_) FieldCheckMelee(now, p0, own);
         if (!deathProcs_.empty() || deaths_.Any()) stepDeaths();
-        if (PlayerProcess(1)) LogNextStepCode();
         const uint32_t slot0Throws = PlayerThrows(0);
         combatSender_.useThrowCount = throwHooks_; combatSender_.throwCount = slot0Throws;
         auto prior = combatSender_.wire.throwSeq;
@@ -3827,6 +4870,7 @@ void GameBridge::TickCombat() {
             else Log("shotray: own shot %u: its line was not seen", unsigned(w.fireSeq));
         }
         for (CloneShotNote n; TakeCloneShotNote(n);) {
+            ++cloneShots_;
             if (n.replaced) Log("shotray: clone's bullet flies the partner's line of shot %u: from %.2f %.2f %.2f along %.4f %.4f %.4f (hers was %.2f m and %.1f deg off)", unsigned(n.seq), n.from.x, n.from.y, n.from.z, n.dir.x, n.dir.y, n.dir.z, n.fromOff, n.degOff);
             else Log("shotray: clone's bullet keeps her own line (shot %u, partner's start %.1f m away)", unsigned(n.seq), n.fromOff);
         }
@@ -4015,14 +5059,36 @@ void GameBridge::TickCombat() {
         if (her.switching != lastCloneCombat_.switching || her.weapon != lastCloneCombat_.weapon || her.reloading != lastCloneCombat_.reloading || her.state != lastCloneCombat_.state || (combatLog_ && her != lastCloneCombat_))
             Log("combat: clone %s", CombatText(her).c_str());
         lastCloneCombat_ = her;
+        {
+            static uint32_t camSaid = 0, nullSaid = 0; uint32_t cams = 0, nulls = 0; BlowCameraCounts(cams, nulls);
+            if ((cams && !camSaid) || nulls > nullSaid + 200 || (nulls && !nullSaid)) { camSaid = cams; nullSaid = nulls; Log("blowcamera: left out for the clone %u times, no place known %u times", cams, nulls); }
+        }
+        {
+            SoloClone c; c.state = her.state; c.weapon = her.weapon; c.clip = her.clip; c.reloading = her.reloading; c.pairFoe = pair_.Foe();
+            if (her.state == kStateMelee) c.action = MeleeActionOf(p1);
+            c.bag = bagHolds_; c.healMoved = healReplay_.On() && healReplay_.Moved(); c.faults = pairFaults_ + meleeFaults_; c.shots = cloneShots_;
+c.hits = cloneHits_;
+            TraceCloneBlow(her.state, c.action);
+            std::lock_guard lk(combatMu_); soloClone_ = c;
+        }
         SetCloneAimHeld(cloneCombatAim_.load() && (combatAimMode_ == 1 || (combatAimMode_ == 0 && !front)));
         bool topUp = her.weapon && her.total >= 0 && her.clip >= 0 && her.total - her.clip < 10 && now - lastAmmoTopUp_ > 3000;
         FillCloneFighter(p0, p1, offPos_, offRot_);
         pair_.Watch(now, her.state);
         clonePaired_ = pair_.Paired() && her.state == kStateMelee;
         cloneHolding_ = HoldsSomebody(her.state);
+        if ((clonePaired_ || cloneHolding_) && !HoldsSomebody(own.state)) promptHide_[0].until = now + 150;
+        WatchBlowView(now, p0, (her.state == kStateMelee || cloneHolding_) && own.state != kStateMelee && !HoldsSomebody(own.state));
+        HideClonePrompts(p1, her.state != kStateMelee && !cloneHolding_);
+        for (int i = 0; i < 2; ++i) if (PromptHide& h = promptHide_[i]; h.asked && (now >= h.until || h.asked >= 300)) {
+            static int rows = 0; const unsigned asked = h.asked.exchange(0), frames = h.frames.exchange(0), on = h.on.exchange(0);
+            if (rows++ < 60) Log("hideprompt: %s: asked in %u frames, on in %u of %u", i ? "blow" : "hold", asked, on, frames);
+        }
+        HideBlowPrompt(now, own.state, p0, p1);
         if (clonePaired_) { a.draw = 0; a.holster = false; }   // not in the middle of a move with somebody
         TickHeal(now, p1, her);
+        if (const int way = ladderAsk_.exchange(0)) AskLadder(p1, way);
+        if (const int way = doorAsk_.exchange(0); way == 1 || way == 2) AskDoor(p1, way);
         if (healReplay_.On()) { a.draw = 0; a.holster = false; }
         if (holdRelease_.Update(now, fresh ? partnerState_.load() : 0, her.state)) {
             static const uintptr_t end = NativeByName("player-end-meatshield");
@@ -4051,12 +5117,15 @@ void GameBridge::TickCombat() {
             // The exact blow refused: the list our own attack button asks for (test 7), the game picks her swing itself.
             static constexpr uint64_t kOpeners = CombatFnv("player-code-openers");
             bool opener = false;
-            if (took == 0 && !her.switching) { took = StartMeleeAction(p1, kOpeners, asHer); opener = took == 1; }
+            // The halves of a blow have no stand-in: another swing would cut the one she is in.
+            const bool half = meleehits::Lands(a.meleeStart) || meleehits::Begins(a.meleeStart);
+            if (took == 0 && !her.switching && !half) { took = StartMeleeAction(p1, kOpeners, asHer); opener = took == 1; }
             // The game may have waited inside, and moved them meanwhile.
             p0 = PlayerProcess(0); p1 = PlayerProcess(1);
             if (!p0 || !p1) { if (took >= 0) combatReplay_.MeleeAnswer(now, took == 1); return; }
+            if (took == -2) ++meleeFaults_;
             if (opener) Log("combatsync: exact blow refused, her own opening blow TAKEN instead");
-            if (took >= 0) combatReplay_.MeleeAnswer(now, took == 1);
+            if (took >= 0) combatReplay_.MeleeAnswer(now, took == 1 || meleehits::Lands(a.meleeStart));
             if (took == 1) combatMeleeAskedAt_ = now;
             if (took == -2 || took != combatMeleeTook_ || a.meleeStart != combatMeleeName_) {   // asked again every 50 ms while refused
                 combatMeleeTook_ = took; combatMeleeName_ = a.meleeStart;
@@ -4209,6 +5278,7 @@ static bool FindTraversalFollow(uint64_t state) {
 // which has been written here since 11-02), so her next step starts from it; the ground under her stays the game's.
 void GameBridge::AfterUpdate(uintptr_t player, int index) { if (g_updateBridge) g_updateBridge->OnAfterUpdate(player, index); }
 void GameBridge::OnAfterUpdate(uintptr_t player, int index) {
+    if (index == 0) WatchPrompts();
     const uint64_t now = FrameMs();
     const auto frame = FrameOf(player);
     if (!frame) return;
@@ -4279,6 +5349,7 @@ void GameBridge::TickCloneDrive() {
         if (GetEnvironmentVariableW(L"TLOU2COOP_THETA", v, 32)) { cloneTheta_ = static_cast<float>(_wtof(v)); thetaCal_.MarkSettled(); Log("clonetheta: %.2f kept from before the reload (settled)", cloneTheta_); }
     }
     if (const uintptr_t at = placeWatchAt_.exchange(0)) PlaceWatchStart(at);
+    if (const int why = armWatchWant_.exchange(0)) { Log("placewatch: our arm, %s", why == 1 ? "while it reaches" : "a while after, to compare"); PlaceWatchStart(armWatchAt_[0], armWatchAt_[1], why == 1); }
     PlaceWatchTick();
     if (!cloneDrive_ || cloneDriveQueued_.exchange(true)) return;
     RunOnGameFiber([this] {
@@ -4286,7 +5357,8 @@ void GameBridge::TickCloneDrive() {
         if (!cloneDrive_) return;
         // Partner in another section (section sync): their spots are not in this level. Driving or snapping her
         // there would throw her out of the world (10-20 07:20 crash), so she stands still, hidden (dllmain).
-        if (cloneApart_.load()) { glideUntil_ = 0; SetCloneRawStick(false, 0, 0); SetCloneFaceDir(PlayerProcess(1), false, 0, 1); return; }
+        if (helping_.load()) { SetCloneFacing(false, 0, 0); SetCloneWorldStick(false, 0, 0); lastDrive_ = GetTickCount64(); }   // the scene's animation has her
+        if (cloneApart_.load() || helping_.load()) { glideUntil_ = 0; SetCloneRawStick(false, 0, 0); SetCloneFaceDir(PlayerProcess(1), false, 0, 1); return; }
         if (const auto t0 = GetTickCount64(); true) { if (t0 - lastDrive_ > 1500) arriving_ = true; lastDrive_ = t0; }
         uintptr_t p = PlayerProcess(1), slot = JoypadSlot(3);
         ThrowView driveView{cloneAimYaw_.load(), cloneAimPitch_.load()};
@@ -4380,7 +5452,7 @@ void GameBridge::TickCloneDrive() {
         if (cloneCatchUp_ && mx == 0 && mz == 0 && GetTickCount64() - cloneMoveAt_ < 500) {   // they stopped: arrive
             Vec3 tgt; bool have;
             { std::lock_guard lk(cloneMu_); tgt = cloneTarget_; have = cloneHasTarget_; }
-            if (have) if (auto cp = PlaceOf(p)) ArriveStick(tgt.x - cp->x, tgt.z - cp->z, mx, mz);
+            if (have) if (auto cp = PlaceOf(p)) ArriveStick(tgt.x - cp->x, tgt.z - cp->z, mx, mz, 0.35f, 15.f);
         }
         if (cloneCatchUp_ && (mx != 0 || mz != 0)) {
             Vec3 tgt; bool have, tmov;
@@ -4399,9 +5471,27 @@ void GameBridge::TickCloneDrive() {
             if (d.say == Say::Opened) Log("door: the clone is opening it too, after %d presses", presses);
             if (d.say == Say::GaveUp) Log("door: the clone could not open it: %d presses, she is %.2f m from the spot, her state %016llx", presses, Distance(spot, *cp), static_cast<unsigned long long>(stateNow));
             if (d.place) { cloneFixAt_ = GetTickCount64(); sprint_.Moved(); const bool ok = engineTeleport(p, spot, yaw); Log("door: put her where the partner stood: %s", ok ? "sent" : "FAILED"); }
+            if (d.ask) doorAsk_ = d.ask;
             doorPress = d.press; doorBusy = d.busy || stateNow == kStateDoor;
         }
+        if (GetTickCount64() < openHold_) {   // at a drawer the partner opens (TickOpen)
+            doorBusy = true; Vec3 spot; float yaw; { std::lock_guard lk(cloneMu_); spot = openSpot_; yaw = openYaw_; }
+            if (openPlace_.exchange(false)) { cloneFixAt_ = GetTickCount64(); sprint_.Moved(); Log("open: put her where the partner stood: %s", engineTeleport(p, spot, yaw) ? "sent" : "FAILED"); }
+        }
         if (doorBusy || clonePaired_.load()) { mx = mz = 0; catchSprint = false; }
+        // A jump over something, a ladder: from where the partner did it (core/movefollow.h).
+        MoveFollow::Out mv;
+        if (cloneTraversal_ && !mirrorActive_ && !doorBusy && !clonePaired_.load() && !cloneHolding_.load()) if (const auto cp = PlaceOf(p)) {
+            const auto q = Read<Quat>(p + offRot_);
+            Vec3 spot; float yaw; int presses, again; const char* name;
+            { std::lock_guard lk(cloneMu_); mv = move_.Update(GetTickCount64(), stateNow, *cp, q ? YawFromQuat(*q) : 0.f); spot = move_.Spot(); yaw = move_.Yaw(); presses = move_.Presses(); name = move_.Name(); again = move_.Again(); }
+            if (mv.on) { mx = mv.x; mz = mv.z; catchSprint = false; }
+            if (mv.ask) ladderAsk_ = mv.ask;
+            if (mv.say == MoveFollow::Say::Began) Log("movefollow: %s %s, she is %.2f m from its start (height %.2f)", again ? "she came off at the wrong end; once more the" : "the partner's", name, std::hypot(spot.x - cp->x, spot.z - cp->z), spot.y - cp->y);
+            if (mv.say == MoveFollow::Say::Done) Log("movefollow: she does the %s, after %d presses", name, presses);
+            if (mv.say == MoveFollow::Say::GaveUp) Log("movefollow: no %s: %d presses, she is %.2f m from its start, her state %016llx", name, presses, std::hypot(spot.x - cp->x, spot.z - cp->z), static_cast<unsigned long long>(stateNow));
+            if (mv.place) { cloneFixAt_ = GetTickCount64(); sprint_.Moved(); Log("movefollow: put at the start of the %s: %s", name, engineTeleport(p, spot, yaw) ? "sent" : "FAILED"); }
+        }
         // Sprint (core/sprintfollow.h): theirs from how fast their place moves.
         SprintFollow::Out run;
         if (cloneSprint_) if (const auto cp = PlaceOf(p)) {
@@ -4438,7 +5528,7 @@ void GameBridge::TickCloneDrive() {
         // instead (the AimHold mechanism) while they strafe.
         bool strafeWrite = false;
         float strafeYaw = 0.f;
-        if (cloneStrafeWrite_) {
+        if (cloneStrafeWrite_ && !mv.on) {   // on a ladder her heading is the ladder's
             // From the first frame their stick says strafe (their moving flag lags ~0.4 s behind it), and kept 0.3 s after
             // it drops, so a stop/start or a 90 degree leg change never lets her own walk facing spin her (11-02 10:54).
             float ty; { std::lock_guard lk(cloneMu_); ty = cloneTargetYaw_; }
@@ -4487,7 +5577,7 @@ void GameBridge::TickCloneDrive() {
             unsigned long long now = GetTickCount64();
             int want = cloneWantStance_.load(), have = PlayerStanceOf(p);
             bool fresh = now - cloneMoveAt_ < 1000;
-            const bool quiet = now < quietBUntil_ || clonePaired_.load() || cloneHolding_.load();
+            const bool quiet = now < quietBUntil_ || now < openHold_ || clonePaired_.load() || cloneHolding_.load();
             if (quiet) { stanceBUntil_ = 0; stanceNextAt_ = std::max(stanceNextAt_, now + 300); }
             if (!quiet && now >= stanceBUntil_ && now >= stanceNextAt_ && fresh && want >= 0 && have >= 0 && want != have) {
                 // Tap toggles stand <-> crouch and gets up from prone to crouch; a long hold goes prone.
@@ -4503,6 +5593,7 @@ void GameBridge::TickCloneDrive() {
         if (doorBusy) held &= ~0x1F0ull;   // nothing else in the middle of a door
         if (cloneHolding_.load() || clonePaired_.load()) held &= ~0x1F0ull;   // nor with somebody in her hands: these let go or kill
         if (doorPress) held |= 0x10;
+        held |= mv.press;
         // Aim turn: while the other player aims (LT), turn the clone's camera with her right stick
         // until her facing matches theirs (a player aiming faces the camera). Sign: [clone] AimSign.
         float rx = 0.f;
@@ -4705,7 +5796,7 @@ void GameBridge::TickCloneDrive() {
                 float step = cloneStandTurnStep_;
                 if (!still || std::fabs(err) < 0.05f) standTurning_ = false;
                 else if (std::fabs(err) > (step > 0 ? 0.12f : 0.35f)) standTurning_ = true;   // stepping: follow closely
-                if (cloneStandTurn_ && !cloneFaceForce_ && standTurning_ && tn - cloneFixAt_ > 1000 && tn - lastStandTurn_ >= (step > 0 ? cloneStandTurnMs_ : 1500u)) {
+                if (cloneStandTurn_ && !cloneFaceForce_ && !mv.on && standTurning_ && tn - cloneFixAt_ > 1000 && tn - lastStandTurn_ >= (step > 0 ? cloneStandTurnMs_ : 1500u)) {
                     lastStandTurn_ = tn;
                     float to = step > 0 && std::fabs(err) > step ? mine + (err > 0 ? step : -step) : look;
                     bool ok = engineTeleport(p, *cp, to);
@@ -4729,7 +5820,8 @@ void GameBridge::TickCloneDrive() {
             if (!airborne) airborneSince_ = 0; else if (!airborneSince_) airborneSince_ = tn;
             if (airborne && tn - airborneSince_ < 1500) jumpGraceUntil_ = tn + 500;   // + a moment after landing
             bool broken = have && cp && tn >= jumpGraceUntil_ && CloneSpotBroken(*cp, tgt);
-            const bool tied = airborne || doorBusy || clonePaired_.load() || herState == kStateDoor || FindTraversalFollow(herState);
+            const bool tied = airborne || doorBusy || mv.on || clonePaired_.load() || herState == kStateDoor || FindTraversalFollow(herState) ||
+                              partnerState_.load() == tstate::Rope || partnerState_.load() == tstate::ClimbUp;   // nor put beside a partner who hangs in the air: she fell (23:26:57)
             const bool glide = cloneSmooth_ && have && cp && !broken && !tied && tn >= jumpGraceUntil_ && !plotScripted_ && plotAp_ == 0 && !bagHolds_ &&
                                GetTickCount64() - cloneMoveAt_ < 700 && WorldSpotUsable(tgt, &*cp) && !NearOrigin(tgt);
             glideUntil_ = glide ? tn + 250 : 0;
@@ -4748,7 +5840,7 @@ void GameBridge::TickCloneDrive() {
                 }
                 bool unseen = false;
                 if (const uintptr_t p0 = PlayerProcess(0)) if (const auto me = PlaceOf(p0)) unseen = OutOfView(*me, aimYaw_.load(), *cp) && OutOfView(*me, aimYaw_.load(), tgt);
-                if (const Snap why = snapRule_.Check(tn, err, unseen); why != Snap::None) {
+                if (const Snap why = snapRule_.Check(tn, err, unseen, !tmov && shown->speed < 0.05f); why != Snap::None) {
                     cloneFixAt_ = tn; sprint_.Moved();
                     const bool ok = engineTeleport(p, tgt, tyaw);
                     Log("glide: %s, %.1f m off (height %.1f), her state %016llx: teleported: %s", SnapName(why), flat, err.y, static_cast<unsigned long long>(herState), ok ? "sent" : "FAILED");
@@ -4774,7 +5866,7 @@ void GameBridge::TickCloneDrive() {
                 else if (!glide) {
                 bool still = cloneStillSince_ && tn - cloneStillSince_ > 1000;
                 // In the air, on a ledge or at a door her own animation is taking her there: a jump up to 4 m off is normal.
-                if (d > (tied ? 8.f : 4.f) || (still && !tied && d > 1.5f)) {
+                if (d > (mv.rope || herState == tstate::ClimbUp ? 60.f : tied ? 8.f : 4.f) || (still && !tied && d > 1.5f)) {
                     cloneFixAt_ = tn; sprint_.Moved();
                     bool ok = engineTeleport(p, tgt, tyaw);
                     Log("clonedrive: drift %.1f m%s (her y %.1f, target y %.1f), snapped to the other player's spot: %s", d, still ? " (standing)" : "", cp->y, tgt.y, ok ? "sent" : "FAILED");
@@ -4815,7 +5907,7 @@ void GameBridge::TickDinaMotion() {
         cloneDriveQueued_ = false;
         if (!cloneDrive_) return;
         uintptr_t p = PlayerProcess(1);
-        if (!dinaMotion_.load() || !p || cloneApart_.load() || !clonePackages_.Ready()) {
+        if (!dinaMotion_.load() || !p || cloneApart_.load() || helping_.load() || !clonePackages_.Ready()) {
             SetCloneWorldStick(false, 0, 0); SetCloneRawStick(false, 0, 0); return;
         }
         float x = cloneMoveX_.load(), z = cloneMoveZ_.load();
@@ -5847,6 +6939,7 @@ uint64_t GameBridge::OnEnemyAttack(uint64_t info, uint64_t target, const char* n
     const float before = NativeFloat(0x40F7A0, sid);
     if (!(before > 0.f)) return pass(info, target);   // a body, or not readable: nothing to keep
     const bool say = !posted && hitLogs_.fetch_add(1) < 400;
+    if (clone && !posted && kind == kAttackMelee) { cloneHitSid_ = sid; cloneHitAt_ = GetTickCount64(); ++cloneHits_; }
     if (!clone) {
         const uint64_t r = pass(info, target);
         if (posted) return r;
@@ -5872,6 +6965,14 @@ uint64_t GameBridge::OnEnemyAttack(uint64_t info, uint64_t target, const char* n
             const uint64_t r = pass(info, target);
             if (say) Log("enemyhit: copied on '%s', kind %u, it is dead on the other PC: %s", name, kind, NativeFloat(0x40F7A0, sid) > 0.f ? "still up" : "falls by this blow");
             return r;
+        }
+    }
+    // A finisher the game chose for her by itself: the partner did none, so on their PC this enemy lives (2026-12-25 15:19:05).
+    if (kind == kAttackMelee) if (const uintptr_t her = PlayerProcess(1)) {
+        const uint64_t doing = MeleeActionOf(her);
+        if (meleehits::Ends(doing) && doing != partnerBlows_[0] && doing != partnerBlows_[1] && doing != partnerBlows_[2]) {
+            if (say) Log("enemyhit: on '%s' left out, the finisher %016llx is the game's own idea, not the partner's", name, (unsigned long long)doing);
+            return 0;
         }
     }
     const float full = NativeMaxHealth(sid);

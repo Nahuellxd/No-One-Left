@@ -321,6 +321,7 @@ static void TestArriveStick() {
     ArriveStick(0.2f, 0.1f, x, z); CHECK(x == 0 && z == 0);                 // close enough: stand
     ArriveStick(2.f, 0.f, x, z); CHECK(x > 0.65f && x <= 0.7f && z == 0);    // far: capped walk toward
     ArriveStick(0.f, -0.5f, x, z); CHECK(z < 0 && std::fabs(z) >= 0.3f);     // near: slow, still moving
+    ArriveStick(4.2f, 0.f, x, z, 0.35f, 15.f); CHECK(x > 0.99f && x <= 1.f);
     ArriveStick(5.f, 0.f, x, z); CHECK(x == 0);                              // too far: leave it to the snap
 }
 

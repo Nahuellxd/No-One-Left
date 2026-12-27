@@ -34,6 +34,8 @@ public:
         std::function<void(const std::string& reason)> onRejected;
         std::function<void(uint8_t slot, const PlayerState&)> onPlayerState;
         std::function<void(uint8_t slot, const FlightWire&)> onFlightSample;
+        std::function<void(uint8_t slot, const std::vector<uint8_t>&)> onDown;   // core/downed.h
+        std::function<void(uint8_t slot, const std::vector<uint8_t>&)> onPose;   // packed, not read yet
         std::function<void(uint8_t slot, const InputFrame&)> onInput;
         std::function<void(const Objective&)> onObjective;
         std::function<void(uint8_t slot)> onTeleportRequest;
@@ -70,6 +72,8 @@ public:
     // Host: to every client. Client: to host.
     void SendPlayerState(const PlayerState& s);
     void SendFlightSample(const FlightWire& s);
+    void SendPose(const std::vector<uint8_t>& packed);
+    void SendDown(const std::vector<uint8_t>& packed);
     void SendInput(const InputFrame& in);
     void SendObjective(const Objective& o);                 // host only
     void SendTeleportRequest();                             // client only

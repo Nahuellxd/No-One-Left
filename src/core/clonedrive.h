@@ -179,12 +179,12 @@ inline bool CloneSpotBroken(const Vec3& clone, const Vec3& partner) {
 
 // After the other player stops, walk her the rest of the way instead of leaving her short (the standing
 // snap then teleported her, user 11:3x). Returns a world stick toward the error, 0 inside `within` metres;
-// slower when close so she does not overshoot.
+// slower when close so she does not overshoot. From 2.5 m at full stick (4.2 m off she stood still for 5 s, 2026-12-26 17:50:41).
 inline void ArriveStick(float errX, float errZ, float& outX, float& outZ, float within = 0.35f, float maxDist = 4.f) {
     float d = std::sqrt(errX * errX + errZ * errZ);
     outX = outZ = 0.f;
     if (d < within || d > maxDist) return;
-    float mag = d * 0.6f; if (mag < 0.3f) mag = 0.3f; if (mag > 0.7f) mag = 0.7f;
+    float mag = d * 0.6f; if (mag < 0.3f) mag = 0.3f; if (mag > 0.7f) mag = d > 2.5f ? 1.f : 0.7f;
     outX = errX / d * mag; outZ = errZ / d * mag;
 }
 
