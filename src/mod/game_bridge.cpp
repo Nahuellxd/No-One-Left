@@ -2229,8 +2229,9 @@ static Fns FindRemoval() {   // apart: MSVC takes no __try next to objects to cl
     const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
     return body ? Fns{call(body + 0x134), call(body + 0xE4)} : Fns{};
 }
+static const Fns& Removal() { static const Fns f = FindRemoval(); return f; }
 static const char* KillCloneNow() {
-    static const Fns f = FindRemoval();
+    const Fns& f = Removal();
     const uintptr_t her = CloneProcess();
     if (!her) return "there is no clone";
     if (BeingRemoved(her)) return "the game is at it already";
@@ -4069,8 +4070,9 @@ static uintptr_t FindScriptOf() {   // apart: MSVC takes no __try next to object
     if (body) SetScriptAsker(call(body + 0xAA));
     return body ? call(body + 0x71) : 0;
 }
+static uintptr_t ScriptAsk() { static const uintptr_t fn = FindScriptOf(); return fn; }
 static uintptr_t ScriptOf(uintptr_t process) {
-    static const uintptr_t fn = FindScriptOf();
+    const uintptr_t fn = ScriptAsk();
     if (!fn || !process) return 0;
     __try { return reinterpret_cast<uintptr_t (*)(uintptr_t)>(fn)(process); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
