@@ -359,6 +359,18 @@ void Session::handlePacket(uint32_t ip, uint16_t port, const uint8_t* data, size
         if (cb_.onFlightSample) cb_.onFlightSample(fromSlot,sample);
         break;
     }
+    case MsgType::DownState: {
+        if (h.flags || !connected() || r.remaining() != 6) return;
+        std::vector<uint8_t> packed(6); for (auto& b : packed) b = r.u8();
+        if (cb_.onDown) cb_.onDown(fromSlot, packed);
+        break;
+    }
+    case MsgType::PoseFrame: {
+        if (h.flags || !connected() || !r.remaining()) return;
+        std::vector<uint8_t> packed(r.remaining()); for (auto& b : packed) b = r.u8();
+        if (cb_.onPose) cb_.onPose(fromSlot, packed);
+        break;
+    }
     case MsgType::PlayerState: {
         uint8_t slot = r.u8();
         PlayerState s;
@@ -467,6 +479,16 @@ void Session::SendFlightSample(const FlightWire& s) {
     if (!connected() || peers_.size()!=1 || !s.Valid()) return;
     Writer w;Write(w,s);
     for (auto& [slot,p]:peers_)  sendUnreliable(p,MsgType::FlightSample,w.data());
+}
+
+void Session::SendPose(const std::vector<uint8_t>& packed) {
+    if (!connected() || packed.empty()) return;
+    for (auto& [slot, p] : peers_) sendUnreliable(p, MsgType::PoseFrame, packed);
+}
+
+void Session::SendDown(const std::vector<uint8_t>& packed) {
+    if (!connected() || packed.size() != 6) return;
+    for (auto& [slot, p] : peers_) sendUnreliable(p, MsgType::DownState, packed);
 }
 
 void Session::SendInput(const InputFrame& in) {

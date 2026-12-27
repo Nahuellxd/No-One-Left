@@ -64,6 +64,9 @@ int main() {
         SnapRule s; for (uint64_t t = 10; t < 60000; t += 50) assert(s.Check(t, {5.f, 0, 0}, false) == Snap::None);   // v4 teleported here every 2.3 s
         assert(s.Check(60010, {5, 0, 0}, true) == Snap::None && s.Check(61100, {5, 0, 0}, true) == Snap::Unseen);
         SnapRule k; k.Check(10, {7, 0, 0}, false); assert(k.Check(3000, {7, 0, 0}, false) == Snap::None && k.Check(4100, {7, 0, 0}, false) == Snap::Stuck);
+        SnapRule h; for (uint64_t t = 10; t < 2400; t += 50) assert(h.Check(t, {3.6f, 0, 0}, false, true) == Snap::None);   // at a wall, the partner stands
+        assert(h.Check(2600, {3.6f, 0, 0}, false, true) == Snap::Stuck);
+        SnapRule w; for (uint64_t t = 10; t < 20000; t += 50) assert(w.Check(t, {6.f - float(t) * .0003f, 0, 0}, false, true) == Snap::None);   // on her way, slowly
         SnapRule l; assert(l.Check(10, {0, 2, 0}, false) == Snap::None && l.Check(3100, {0, 2, 0}, false) == Snap::Level);
         SnapRule m; m.Check(10, {7, 0, 0}, false); m.Check(1000, {0.2f, 0, 0}, false); assert(m.Check(4500, {7, 0, 0}, false) == Snap::None);   // it came closer meanwhile
         // Looking along +Z from 2.5 m behind: behind us is unseen, ahead and at the edge of a wide picture is not.

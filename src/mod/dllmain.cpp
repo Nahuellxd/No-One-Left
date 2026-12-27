@@ -1,5 +1,9 @@
 #include "core/remembered.h"
 #include "core/hostmirror.h"
+#include "core/solopartner.h"
+#include "core/solotour.h"
+#include "core/downed.h"
+#include "core/simlink.h"
 // coop.dll: the co-op runtime. version.dll (loader.cpp) loads a shadow copy of it
 // and calls CoopStart/CoopStop, so a rebuilt coop.dll hot-reloads in the running game.
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +24,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <random>
@@ -37,6 +42,7 @@
 #include "core/sections.h"
 #include "mod/fiber_hook.h"
 #include "mod/game_bridge.h"
+#include "mod/anim_copy.h"
 #include "mod/log.h"
 #include "mod/main_thread.h"
 #include "mod/input_inject.h"
@@ -654,6 +660,7 @@ void CoopMain() {
         }
     };
     auto feedClone = [&](const PlayerState& s, bool validSpot) {
+        bridge.SetPartnerDoor(s.state, s.door);
         bridge.SetCloneMove(s.moveX, s.moveZ, s.padHeld, validSpot ? &s.pos : nullptr, s.yaw, (s.flags & kMoving) != 0, s.stance, s.aimYaw, s.aimPitch, s.flags, s.state, s.clock);
         PartnerShotRays().Add(GetTickCount64(), s.shotRays);
         bridge.SetCloneWeapon(s.weapon, s.throws, s.state, (s.combat.flags & kCombatAimThrow) != 0);
@@ -664,7 +671,76 @@ void CoopMain() {
         bridge.SetCloneFoe(s.meleeFoe, s.state);
         if (s.throwLanding) SetPartnerLanding(*s.throwLanding);
     };
+    // Knocked down instead of dead (core/downed.h). Only with a partner whose version knows it too, or alone with "dina derribo".
+    const bool downedOn = cfg.getBool("sync", "Downed", true);
+    const int reviveKey = ParseKey(cfg.get("sync", "ReviveKey", "E"));
+    Downed downed; SoloDown soloDown; DownTrace downTrace; bool downDied = false;
+    DownWire downHeard; ULONGLONG downHeardAt = 0, downSentAt = 0; bool downUi = false; float downTop = -1e9f, downY = 0; ULONGLONG downYAt = 0, downDropAt = 0;
+
+    cb.onDown = [&](uint8_t, const std::vector<uint8_t>& packed) {
+        Reader r(packed.data(), packed.size()); DownWire w;
+        if (!downedOn || !Read(r, w)) return;
+        if (!downHeardAt) Log("downed: the other PC knows it too: a deadly blow knocks down");
+        if (w.state != downHeard.state) Log("downed: the partner is %s (#%u)", w.state == DownWire::Down ? "down" : w.state == DownWire::Dead ? "bled out" : "up", w.epoch);
+        downHeard = w; downHeardAt = GetTickCount64();
+    };
+    // Broken glass is the same on both PCs (core/glass.h); "dina vidrio" tries it without a second PC.
+    // The hand that takes something is seen on the other PC (core/reach.h); "dina objeto" tries it without a second PC.
+    bridge.deathWatch_ = cfg.getBool("debug", "death_watch", false); bridge.reachOn_ = cfg.getBool("sync", "PickupAnimation", true); bridge.useKey_ = reviveKey;
+    bool soloReach = false; Opened soloOpen; ULONGLONG soloOpenAt = 0; bool soloTwin = false; std::deque<std::pair<ULONGLONG, Reach>> soloReaches;
+    const bool glassOn = cfg.getBool("sync", "Glass", true) && bridge.InstallGlass();
+    GlassBook glass; SoloGlass soloGlass; unsigned glassLoads = 0; ULONGLONG glassSeenAt = 0; int glassAwaited = 0, glassGood = 0;
+    const auto glassWorld = [&] { const auto w = bridge.CurrentWorldPack(); uint32_t h = 2166136261u; for (unsigned char c : w) h = (h ^ c) * 16777619u; return h; };
+    const auto sendGlass = [&](const GlassWire& g) { WorldEvent e; e.eventId = kWorldGlass; e.args = GlassPack(g); session.SendWorldEvent(e); };
+    const auto takeGlass = [&](const std::vector<uint8_t>& packed) {
+        GlassWire g; if (!GlassUnpack(packed, g)) { Log("glass: a message that cannot be read, %zu bytes", packed.size()); return; }
+        if (g.world != glassWorld()) { Log("glass: the partner is in another part of the story, %zu left aside", g.breaks.size()); return; }   // asked for again after our load
+        if (g.ask) { glass.TellAll(); Log("glass: the partner asks what is broken: %zu panes", glass.Broken()); }
+        for (const auto& b : g.breaks) glass.Theirs(GetTickCount64(), b);
+    };
+    // Alone, what she is fed with over a pretended connection (core/simlink.h; "dina red").
+    enum : uint8_t { kLinkState = 0, kLinkPose = 1, kLinkDown = 2 };
+    SimLink link; PlayerTickOrder linkOrder; ULONGLONG linkSentAt = 0, linkSaidAt = 0; bool linkFed = false;
+    // The partner without a second PC (core/solopartner.h): the mirror's body, fed by a script instead of by our own player.
+    SoloPartner solo;
+    SoloReport soloReport;
+    std::vector<int> soloQueue;            // asked for, starts when she is there
+    bool soloMark = false;                 // F7 while it runs
+    std::vector<EnemyState> soloFoes; uint32_t soloEpoch = 0; ULONGLONG soloFoesAt = 0;
+    PlayerState soloLast;
+    const std::wstring soloFile = dir + L"tlou2-coop\\prueba-dina.txt";
+    auto saveSolo = [&] {
+        if (FILE* f = _wfopen(soloFile.c_str(), L"wb")) {
+            fprintf(f, "Prueba con la Dina de prueba, coop.dll %s %s\r\n%s", __DATE__, __TIME__, soloReport.Text().c_str());
+            fclose(f);
+        }
+    };
+    // The long test (core/solotour.h): "dina larga".
+    unsigned long long poseIn = 0;   // when the other PC's last pose came
+    bool swapAsked = false, copyAsked = false;   // "dina cambio": one Dina at a time (core/storyswap.h)
+    SoloTour tour; bool tourHolds = false;   // tourHolds: the mirror goes off, the test only waits
+    auto endTour = [&](const char* reason) {
+        const auto lines = tour.Summary();
+        Log("dinalarga: over (%s), coop.dll built %s %s", reason, __DATE__, __TIME__);
+        for (const auto& l : lines) Log("dinalarga: total: %s", l.c_str());
+        if (FILE* f = _wfopen((dir + L"tlou2-coop\\prueba-larga.txt").c_str(), L"wb")) {
+            fprintf(f, "Prueba larga, coop.dll %s %s\r\n", __DATE__, __TIME__);
+            for (const auto& l : lines) fprintf(f, "%s\r\n", l.c_str());
+            fclose(f);
+        }
+        tour.Stop();
+    };
+    auto stopSolo = [&](const char* reason) {
+        soloQueue.clear();
+        if (tour.On() && !tourHolds) endTour(reason);
+        if (!solo.On()) return;
+        const char* key = SoloPartner::About(std::max(solo.Current(), 0)).key;
+        if (solo.Acting()) { soloReport.Erase(key); saveSolo(); }   // stopped by us, not by the move: it is tried again
+        Log("dinaprueba: stopped at '%s' (%s)", key, reason);
+        solo.Stop();
+    };
     auto stopMirror = [&](const char* reason) {
+        stopSolo(reason);
         if (!mirror.enabled && !mirror.deadline) return;
         bool active = mirror.enabled;
         mirror.Stop();
@@ -685,6 +761,7 @@ void CoopMain() {
         stopMirror("real player joined");
         Log("player %u joined: %s", slot, h.playerName.c_str());
         resendMask = true; lastSectionSend = 0;
+        soloGlass.Stop(); glass.TellAll();
         OverlayNotify(Wide(h.playerName) + L" joined");
         OverlayCue(2);
         if (objective) session.SendObjective(*objective);
@@ -790,6 +867,7 @@ void CoopMain() {
 
         if (validSpot && !cloneOnAtStart && !bridge.cloneDrive_) bridge.DrivePuppet(slot, s);   // clone mode never puppets the story companion
     };
+    cb.onPose = [&](uint8_t, const std::vector<uint8_t>& packed) { if (session.peerCount() == 1) { poseIn = GetTickCount64(); AnimCopyReceive(packed); } };
     cb.onFlightSample=[&](uint8_t slot,const FlightWire& f) {
         if (!flightActive || slot!=(isHost?1:0) || session.peerCount()!=1 || bridge.IsPaused().value_or(true) ||
             sectionForFlight()!=flightSection || !flightInbox.Push(f,flightSection)) return;
@@ -846,6 +924,9 @@ void CoopMain() {
             if (SectionFromArgs(e.args, s)) partnerSection = s;
             return;
         }
+        if (Reach r; e.eventId == kWorldReach) { if (bridge.reachOn_ && ReadReach(e.args, r)) bridge.QueueReach(r); return; }
+        if (Opened o; e.eventId == kWorldOpen) { if (bridge.reachOn_ && ReadOpened(e.args, o)) bridge.QueueOpened(o); return; }
+        if (e.eventId == kWorldGlass) { if (glassOn) takeGlass(e.args); return; }
         if (e.eventId == kWorldMeshMask && e.args.size() >= 5) {
             uint32_t mask; std::memcpy(&mask, e.args.data() + 1, 4);
             bridge.remoteMask_ = mask; bridge.remoteMaskCount_ = e.args[0];
@@ -1017,20 +1098,54 @@ void CoopMain() {
                 enemyWorld = w;
             }
             ULONGLONG nowE = GetTickCount64();
-            if (isHost && session.peerCount() > 0 && nowE - enemySnapAt > 200) { enemySnapAt = nowE; bridge.QueueEnemySnapshot(); }
+            if (isHost && (session.peerCount() > 0 || solo.On()) && nowE - enemySnapAt > 200) { enemySnapAt = nowE; bridge.QueueEnemySnapshot(); }
             if (!isHost && session.connected() && nowE - enemySnapAt > 2000) {
                 enemySnapAt = nowE;
                 bridge.QueueEnemySnapshot(true, session.CaptureDamageOrigin());
             }
             uint32_t enemyEpoch = 0;
-            if (auto v = bridge.TakeEnemyOut(enemyEpoch); !v.empty()) session.SendEnemyStates(v, enemyEpoch);
+            if (auto v = bridge.TakeEnemyOut(enemyEpoch); !v.empty()) {
+                if (solo.On()) { soloFoes = std::move(v); soloEpoch = enemyEpoch; soloFoesAt = nowE; }
+                else session.SendEnemyStates(v, enemyEpoch);
+            } else if (nowE - soloFoesAt > 1500) soloFoes.clear();
             if (!isHost) {
                 uint32_t placesEpoch = 0;
                 if (auto p = bridge.TakePlacesOut(placesEpoch); !p.empty()) session.SendEnemyStates(p, placesEpoch);
                 bridge.FlushEnemyReports(session);
             }
         }
-        if (auto picked = TakePickedUp(); !picked.empty()) bridge.QueueNamePickups(std::move(picked));
+        for (const auto& p : TakePickedUp()) {
+            Log("pickup: '%s' taken here%s", p.name[0] ? p.name : "?", session.connected() ? ", telling the other PC" : "");
+            if (!p.name[0] || !session.connected()) continue;
+            const std::string name = p.name; WorldEvent we; we.eventId = kWorldPickupTaken; we.args = PickupArgs(CombatFnv(p.name), name);
+            session.SendWorldEvent(we);
+        }
+        for (const auto& r : bridge.TakeReaches()) {   // our hand takes something: the other PC shows it (core/reach.h)
+            if (session.connected() && session.peerCount()) { WorldEvent we; we.eventId = kWorldReach; we.args = ReachArgs(r); session.SendWorldEvent(we); }   // a host counts as connected when alone (log 8911e77c)
+            else if (soloReach) { soloReaches.push_back({now + 1500, r}); OverlayNotify(L"Agarraste algo: mira a Dina, ahora lo hace ella"); }
+        }
+        for (const auto& o : bridge.TakeOpened()) {
+            if (o.twin && (!soloReach || session.peerCount())) continue;   // for the test alone
+            if (session.connected() && session.peerCount()) { WorldEvent we; we.eventId = kWorldOpen; we.args = OpenedArgs(o); session.SendWorldEvent(we); }
+            else if (soloReach) { soloOpen = o; soloOpenAt = now; soloTwin = o.twin; OverlayNotify(o.twin ? L"Alejate dos pasos: Dina abre este, que sigue cerrado" : L"Abriste un contenedor: alejate dos pasos y mira. Dina lo abre de nuevo"); }
+        }
+        if (const int a = bridge.openAsk_; a > 1) {
+            bridge.openAsk_ = 0;
+            if (a > 2) OverlayNotify(a == 3 ? L"No hay ningun contenedor al lado tuyo" : L"Ese ya esta abierto. Proba con uno cerrado");
+        }
+        if (const int d = bridge.openDone_.exchange(0); d && soloReach) OverlayNotify(d == 1 ? L"Dina lo abrio: tambien quedo abierto para vos. Agarra lo que haya" : L"Dina lo abrio, pero para el juego sigue cerrado para vos");
+        if (soloOpenAt && now - soloOpenAt > 3000) {   // once our own player is out of the way
+            const auto me = bridge.ReadLocalPlayer(0); const bool away = me && Distance(me->pos, soloOpen.pos) > 1.3f;
+            if (away || now - soloOpenAt > 20000) {
+                Opened o; const bool go = away && mirror.enabled && !soloDown.HerDown() && ReadOpened(OpenedArgs(soloOpen), o); soloOpenAt = 0;
+                Log("open: solo: %s", go ? "now the clone" : !away ? "our player stayed in the way" : "there is no clone to do it"); if (go) bridge.QueueOpened(o, !soloTwin);
+            }
+        }
+        if (soloReach && session.peerCount()) { soloReach = false; Log("reach: solo test off, a real partner is here"); }
+        while (!soloReaches.empty() && now >= soloReaches.front().first) {
+            Reach r; if (mirror.enabled && !soloDown.HerDown() && ReadReach(ReachArgs(soloReaches.front().second), r)) bridge.QueueReach(r); else Log("reach: solo: there is no clone to do it");
+            soloReaches.pop_front();
+        }
         {   // attack hook records (friendly fire): logged twice a second
             static ULONGLONG atkAt = 0;
             if (now - atkAt > 500) { atkAt = now; uint32_t lost = 0; if (auto recs = TakeAttackRecords(&lost); !recs.empty() || lost) bridge.QueueLogAttacks(std::move(recs), lost); }
@@ -1047,11 +1162,6 @@ void CoopMain() {
                 session.SendWorldEvent(we);
             }
         }
-        for (const auto& [sid, name] : bridge.TakePickupOut()) {
-            if (!session.connected()) continue;
-            WorldEvent we; we.eventId = kWorldPickupTaken; we.args = PickupArgs(sid, name);
-            session.SendWorldEvent(we);
-        }
         if (uint32_t w = CheckpointWrites(); w != cpWritesSeen) {
             cpWritesSeen = w;
             Log("checkpoint: written (#%u, task '%s')", w, bridge.CurrentTask().c_str());
@@ -1060,10 +1170,53 @@ void CoopMain() {
         if (uint32_t r = CheckpointRestarts(); r != cpRestartsSeen) {
             cpRestartsSeen = r;
             bridge.NewEnemyScene("restart", true);
+            downed.Reset();
             Log("checkpoint: restart (#%u)", r);
             if (!isHost) ownRestartAt = GetTickCount64();
             if (restartsToIgnore) { --restartsToIgnore; Log("m7: restart #%u was asked for by the host, not reported back", r); }
             else if (session.connected()) session.SendCheckpointRestart({r, isHost ? RestartReason::HostRestarted : RestartReason::PartnerDied});
+        }
+        {   // a load that does not end says so, and what is still there
+            static unsigned loads = 0; static ULONGLONG since = 0, told = 0; static bool left = false;
+            if (const unsigned n = LoadRequests(); n != loads) { loads = n; since = told = LoadMode() == 10 ? 0 : now; left = false; }   // in the main menu nothing ends
+            if (since) {
+                const bool here = bridge.HasPlayer(0); left |= !here;
+                if ((left && here) || (!left && now - since > 10000)) { if (left) Log("load: over after %.1f s", double(now - since) / 1000); since = 0; }
+                else if (now - told > 15000 && now - since < 200000) { told = now; Log("load: NOT over after %.0f s; %s", double(now - since) / 1000, bridge.LoadState().c_str()); }
+            }
+        }
+        if (glassOn) {
+            if (const unsigned n = LoadRequests() + CheckpointRestarts(); n != glassLoads) { glassLoads = n; glass.Clear(now); soloGlass.Loaded(); unsigned lost; GlassTake(lost); }
+            const auto me = bridge.HasPlayer(0) ? bridge.ReadLocalPlayer(0) : std::nullopt;
+            const bool linked = session.connected() && (!isHost || session.peerCount() > 0);
+            if (!me) { glass.Away(); soloGlass.Away(); }
+            static ULONGLONG worldAt = 0; static uint32_t world = 0; bool moved = false;   // on to another part of the story without a load
+            if (me && now - worldAt >= 1000) { worldAt = now; const uint32_t w = glassWorld(); moved = w != world; world = w; }
+            if (me && (glass.Here(now) || moved) && linked) sendGlass({true, glassWorld(), {}});
+            unsigned lost = 0; std::vector<GlassSeen> seen = GlassTake(lost), tell;
+            if (lost) Log("glass: %u breaks at once were too many to keep", lost);
+            for (const auto& s : seen) if (glass.Ours(now, s.b, s.fresh)) { tell.push_back(s); soloGlass.Broke(s.b, s.at); }
+            for (int i = 0; i < 4; ++i) { auto out = glass.Out(); if (out.empty()) break; if (linked) sendGlass({false, glassWorld(), std::move(out)}); }
+            if (me && soloGlass.On() && !linked) {
+                std::vector<GlassBreak> give; const auto say = soloGlass.Tick(now, me->pos, give); const Vec3 at = soloGlass.Place();
+                if (say == SoloGlass::Say::Noted) { Log("glass: solo: noted, the restart comes next"); OverlayNotify(L"Vidrio anotado. Ahora reinicia el punto de control desde el menu de pausa"); }
+                if (say == SoloGlass::Say::GoThere) { Log("glass: solo: too far from %.1f %.1f %.1f", at.x, at.y, at.z); OverlayNotify(L"Volve cerca del vidrio que rompiste (sin romperlo)"); }
+                if (say == SoloGlass::Say::Soon) { Log("glass: solo: near it, in 5 s"); OverlayNotify(L"Mira el vidrio: en 5 segundos se rompe solo, como si lo rompiera tu amigo"); }
+                if (say == SoloGlass::Say::Now) {
+                    glassAwaited = int(give.size()); glassGood = 0; Log("glass: solo: %d breaks come from the partner now", glassAwaited);
+                    for (size_t i = 0; i < give.size(); i += kGlassPerPacket) takeGlass(GlassPack({false, glassWorld(), {give.begin() + i, give.begin() + std::min(give.size(), i + kGlassPerPacket)}}));
+                }
+            }
+            auto due = me && !bridge.IsPaused().value_or(false) && !bridge.InCinematic() ? glass.Due(now) : std::vector<GlassBreak>{};
+            if (!tell.empty() || !due.empty()) bridge.QueueGlass(std::move(tell), std::move(due));
+            for (const auto& [b, did] : bridge.TakeGlassTried()) {
+                glass.Tried(b, did != GlassDid::NotHere && did != GlassDid::Failed);
+                if (glassAwaited > 0) {
+                    glassGood += did == GlassDid::Broke || did == GlassDid::Quiet;
+                    if (did != GlassDid::NotHere && --glassAwaited == 0) { Log("glass: solo: over, %d broke", glassGood); OverlayNotify(glassGood ? L"El juego rompio el vidrio. Lo viste y lo oiste? Manda el log" : L"El vidrio no se rompio. Manda el log"); }
+                }
+            }
+            if (now - glassSeenAt >= 30000) { glassSeenAt = now; if (GlassKnown()) Log("glass: %u things that can break seen, %zu broken, %zu of the partner's waiting", GlassKnown(), glass.Broken(), glass.Waiting()); }
         }
         if (GetTickCount64() - pauseCheckAt > 250) {
             pauseCheckAt = GetTickCount64();
@@ -1126,6 +1279,12 @@ void CoopMain() {
                 if (isHost && bridge.storyActive_ && !(self->flags & 12)) self->storyDina = bridge.TakeStoryDina();
                 session.SendPlayerState(*self);
                 lastSend = now;
+                if (bridge.copyOn_.load()) for (const auto& part : AnimCopyPackets()) {
+                    if (!bridge.copyLoop_.load()) session.SendPose(part);
+                    else if (soloDown.HerDown() || downed.IsDown()) {}   // the test has her do something else than we do
+                    else if (link.On()) link.Send(now, kLinkPose, part);
+                    else AnimCopyReceive(part);
+                }
             }
             if (isHost) gate.ReportPosition(0, self->pos);
         }
@@ -1155,7 +1314,8 @@ void CoopMain() {
 
         // No teleport prompt while a cinematic plays: it owns the characters. None while the partner is in another
         // section either: their spot is in a level we don't have (the F9 section jump is the way there).
-        if (self && session.connected() && !bridge.InCinematic() && !bridge.cloneApart_.load()) {
+        if (downUi) {}   // the prompt line is taken: down, or helping
+        else if (self && session.connected() && !bridge.InCinematic() && !bridge.cloneApart_.load()) {
             TeleportController::Inputs in;
             in.dt = dt;
             in.selfPos = self->pos;
@@ -1257,7 +1417,8 @@ void CoopMain() {
                 if (ss == SectionPrompt::State::Confirm) { OverlayNotify(confirm); Log("section: asked to confirm an unexplored section"); }
                 prevSectionState = ss;
             }
-            if (ss == SectionPrompt::State::Offer) OverlaySetPrompt(offer, -1);
+            if (downUi) {}
+            else if (ss == SectionPrompt::State::Offer) OverlaySetPrompt(offer, -1);
             else if (ss == SectionPrompt::State::Confirm) OverlaySetPrompt(confirm, -1);
         }
 
@@ -1288,7 +1449,8 @@ void CoopMain() {
             lastCmdPoll = now;
             std::wstring cmdPath = dir + L"tlou2-coop\\cmd.txt";
             std::string text;
-            if (toggleMirror) text = mirror.enabled || mirror.deadline ? "espejo off\n" : "espejo on\n";
+            if (toggleMirror && (solo.On() || tour.On())) soloMark = !tour.Held();
+            else if (toggleMirror) text = mirror.enabled || mirror.deadline ? "espejo off\n" : "espejo on\n";
             for (const auto& command : OverlayTakeCommands()) { text += command; text += "\n"; }
             if (GetFileAttributesW(cmdPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 if (FILE* f = _wfopen(cmdPath.c_str(), L"rb")) {
@@ -1304,6 +1466,12 @@ void CoopMain() {
                     if (line.empty()) continue;
                     Log("command: %s", line.c_str());
                     try {
+                    if (line == "soltar") {   // our camera stayed behind
+                        if (mirror.enabled || mirror.deadline) stopMirror("command");
+                        bridge.FreeOwnView();
+                        OverlayNotify(L"Se le pidio al juego que suelte la camara");
+                        continue;
+                    }
                     if (line == "mirror off" || line == "espejo off") {
                         stopMirror("command");
                         continue;
@@ -1313,6 +1481,102 @@ void CoopMain() {
                             mirror.Request(now);
                             reportMirror("Orden recibida");
                         }
+                        continue;
+                    }
+                    if (line == "dina" || line.rfind("dina ", 0) == 0) {
+                        const std::string what = Trim(line.substr(4));
+                        std::vector<int> steps;
+                        if (what == "saltar") { soloMark = solo.On(); continue; }
+                        if (what == "parar") { stopMirror("command"); soloGlass.Stop(); soloReach = false; soloOpenAt = 0; soloReaches.clear(); soloDown.Stop(); downed.Reset(); if (link.On()) { link.Stop(); Log("simlink: off"); } continue; }
+                        if (what == "cambio" || what == "cambio on" || what == "cambio off") {
+                            swapAsked = what == "cambio" ? !swapAsked : what == "cambio on";
+                            Log("storyswap: %s", swapAsked ? "asked for" : "off");
+                            OverlayNotify(swapAsked ? L"Una sola Dina: activado. Funciona mientras la Dina clon esta en marcha" : L"Una sola Dina: apagado. Se ven las dos");
+                            continue;
+                        }
+                        if (what == "red" || what == "red mala" || what == "red off") {
+                            if (what == "red off") link.Stop(); else { link.Start(what == "red" ? kLinkNormal : kLinkBad, uint32_t(now)); linkOrder = {}; linkSaidAt = now; linkFed = false; }
+                            const LinkSpec& s = what == "red" ? kLinkNormal : kLinkBad;
+                            if (link.On()) Log("simlink: on: %u ms, %u more or less, %.0f %% lost, nothing for %u ms every %u s", s.delayMs, s.jitterMs, s.lostPct, s.stallMs, s.stallEveryMs / 1000); else Log("simlink: off");
+                            OverlayNotify(!link.On() ? L"Conexion simulada: apagada" : what == "red" ? L"Conexion simulada: activada, como una VPN normal. Para apagarla: dina red off" : L"Conexion simulada: activada, una VPN mala. Para apagarla: dina red off");
+                            continue;
+                        }
+                        if (what == "vidrio" || what == "vidrio off") {
+                            if (what == "vidrio off") { soloGlass.Stop(); Log("glass: solo: off"); OverlayNotify(L"Prueba de vidrios: apagada"); continue; }
+                            if (!glassOn) { OverlayNotify(L"Los vidrios estan apagados ([sync] Glass) o el juego es otra version"); continue; }
+                            if (session.peerCount()) { OverlayNotify(L"La prueba es sin nadie conectado"); continue; }
+                            soloGlass.Start(); glassAwaited = 0; Log("glass: solo: asked for, coop.dll built %s %s", __DATE__, __TIME__);
+                            OverlayNotify(L"Prueba de vidrios: rompe un vidrio (disparo, golpe o ladrillo)");
+                            continue;
+                        }
+                        if (what == "derribo" || what == "derribo off" || what == "derribo ya") {
+                            if (what == "derribo off") { soloDown.Stop(); downed.Reset(); Log("downed: solo test off"); OverlayNotify(L"Prueba de derribo: apagada"); continue; }
+                            if (!downedOn) { OverlayNotify(L"El derribo esta apagado en coop.ini ([sync] Downed)"); continue; }
+                            if (!HostMirror::Allowed(isHost, session.peerCount(), rcIdentity, dinaIsolation, cloneEnabled)) { OverlayNotify(L"La prueba es para el anfitrion y sin nadie conectado"); continue; }
+                            const bool ready = what == "derribo ya"; soloDown.Start(now, ready); downed.Reset(); downHeardAt = 0;
+                            if (!mirror.enabled) mirror.Request(now);
+                            Log("downed: solo test asked for%s, coop.dll built %s %s", ready ? ", ready for a fight" : "", __DATE__, __TIME__);
+                            OverlayNotify(ready ? L"Derribo listo: si te derriban, Dina te levanta. Para apagarlo: dina derribo off" : L"Prueba de derribo: primero cae Dina, despues vos");
+                            continue;
+                        }
+                        if (what == "cajon" || what == "taquilla") {
+                            if (!soloReach) { OverlayNotify(L"Primero escribi: dina objeto"); continue; }
+                            Log("open: solo: a closed one asked for"); bridge.openAsk_ = 1; continue;
+                        }
+                        if (what == "objeto" || what == "objeto off") {
+                            soloReaches.clear(); soloOpenAt = 0;
+                            if (what == "objeto off") { soloReach = false; Log("reach: solo test off"); OverlayNotify(L"Prueba de objetos: apagada"); continue; }
+                            if (!bridge.reachOn_) { OverlayNotify(L"La animacion de agarrar esta apagada en coop.ini ([sync] PickupAnimation)"); continue; }
+                            if (!HostMirror::Allowed(isHost, session.peerCount(), rcIdentity, dinaIsolation, cloneEnabled)) { OverlayNotify(L"La prueba es para el anfitrion y sin nadie conectado"); continue; }
+                            soloReach = true; if (!mirror.enabled) mirror.Request(now);
+                            Log("reach: solo test asked for, coop.dll built %s %s", __DATE__, __TIME__);
+                            OverlayNotify(L"Prueba de objetos: agarra algo del suelo o abri un cajon y mira a Dina");
+                            continue;
+                        }
+                        if (what == "copia" || what == "copia on" || what == "copia off") {
+                            copyAsked = what != "copia off";   // twice is still on: log 1d0a119c
+                            Log("animcopy: %s", copyAsked ? "asked for" : "off");
+                            OverlayNotify(copyAsked ? L"Copia de animacion: activada. Para apagarla: dina copia off" : L"Copia de animacion: apagada");
+                            continue;
+                        }
+                        if (what == "ayuda" || what == "ayuda on" || what == "ayuda off") {
+                            const bool on = what == "ayuda" ? !bridge.helpOn_.load() : what == "ayuda on";
+                            bridge.helpOn_ = on; if (on) swapAsked = true;   // it is a part of the swap
+                            Log("scenehelp: %s", on ? "asked for (with the swap)" : "off");
+                            OverlayNotify(on ? L"La Dina clon hace las ayudas: activado (con una sola Dina)" : L"Las ayudas para trepar las hace la Dina de la historia");
+                            continue;
+                        }
+                        if (tour.On()) { OverlayNotify(L"La prueba larga ya esta en marcha. \"dina parar\" la termina"); continue; }
+                        if (solo.On()) { OverlayNotify(L"La prueba ya esta en marcha. F7 salta el paso, \"dina parar\" la termina"); continue; }
+                        if (bridge.ReadSoloClone().faults) {   // no more moves with an enemy until then, and the game is going to stop by itself
+                            Log("dinaprueba: not started, the game had an error inside");
+                            OverlayNotify(L"Hubo un error interno. Reinicia el juego antes de seguir la prueba"); continue;
+                        }
+                        const std::string before = SlurpFile(soloFile);
+                        soloReport.Read(before);
+                        const bool otherBuild = before.find(std::string(__DATE__) + " " + __TIME__) == std::string::npos;
+                        if (const auto cut = soloReport.Cut(); !cut.empty()) { Log("dinaprueba: last time it ended in the middle of '%s'", cut.c_str()); if (otherBuild) soloReport.ForgetFailures(); saveSolo(); }
+                        else if (otherBuild) soloReport.ForgetFailures();
+                        if (what == "todo") soloReport.rows.clear();
+                        if (what.empty() || what == "todo") { steps = soloReport.Left(); if (steps.empty()) { soloReport.rows.clear(); steps = soloReport.Left(); } }
+                        else if (what == "larga") {}
+                        else if (what == "pelea") { for (int i = SoloPartner::Stealth; i < SoloPartner::kSteps; ++i) steps.push_back(i); }
+                        else if (const int one = SoloPartner::Find(what); one >= 0) steps.push_back(one);
+                        else {
+                            std::string all; for (int i = 0; i < SoloPartner::kSteps; ++i) all += std::string(" ") + SoloPartner::About(i).key;
+                            Log("dinaprueba: unknown '%s'; dina, dina todo, dina larga, dina pelea, dina cambio, dina ayuda, dina copia, dina red, dina derribo, dina derribo ya, dina vidrio, dina objeto, dina saltar, dina parar, or one of:%s", what.c_str(), all.c_str());
+                            OverlayNotify(L"Pasos:" + Wide(all));
+                            continue;
+                        }
+                        if (!HostMirror::Allowed(isHost, session.peerCount(), rcIdentity, dinaIsolation, cloneEnabled)) {
+                            Log("dinaprueba: refused (host %d, peers %u, strict %d, isolation %d, clone %d)", isHost, unsigned(session.peerCount()), rcIdentity, dinaIsolation, cloneEnabled);
+                            OverlayNotify(L"La prueba es para el anfitrion y sin nadie conectado");
+                            continue;
+                        }
+                        if (what == "larga") { tour.Start(now); tour.Hold(""); soloMark = false; Log("dinalarga: asked for, begins when she is there"); }
+                        soloQueue = steps;
+                        FaultWatchStart();
+                        if (!mirror.enabled) { mirror.Request(now); reportMirror("Orden recibida"); }
                         continue;
                     }
                     // Independent dispatch avoids adding depth to the MSVC-limited chains.
@@ -1759,6 +2023,7 @@ void CoopMain() {
             player0Since = 0;
         }
         if (mirror.deadline) {
+            if (!soloQueue.empty() || tour.On()) mirror.deadline = now + 120000;   // the test waits for as long as the scene takes
             const auto pack = bridge.CurrentWorldPack();
             if (!mirror.Waiting(now)) stopMirror("tiempo agotado, pulsa F7 en partida");
             else if (!HostMirror::Allowed(isHost, session.peerCount(), rcIdentity, dinaIsolation, cloneEnabled))
@@ -1781,15 +2046,150 @@ void CoopMain() {
             if (session.peerCount() || !self || !bridge.HasPlayer(0) || deferSetup ||
                 bridge.InCinematic() || bridge.padMirror_ || !HostMirror::Valid(*self) ||
                 chapterPartner(bridge.CurrentWorldPack()) != CharacterId::Dina) {
+                // A cutscene, a load, a death: the test goes on afterwards with what is left of it.
+                const auto left = solo.On() && !session.peerCount() ? solo.Remaining() : std::vector<int>{};
+                if (tour.On() && !session.peerCount()) {
+                    const char* why = bridge.InCinematic() ? "una cinematica" : self && (self->flags & 8) ? "una muerte" : !self || !bridge.HasPlayer(0) ? "una carga" : "un cambio de zona";
+                    if (!tour.Held()) { tour.Hold(why); Log("dinalarga: on hold: %s (task '%s')", why, bridge.CurrentTask().c_str()); }
+                    tourHolds = true;
+                }
                 stopMirror("session or gameplay changed");
+                if (std::exchange(tourHolds, false)) mirror.Request(now);
+                if (!left.empty()) {
+                    soloQueue = left; mirror.Request(now);
+                    Log("dinaprueba: on hold, %zu steps left", left.size());
+                    OverlayNotify(L"Prueba en pausa. Sigue sola cuando vuelvas a jugar");
+                }
             } else {
+                if (tour.Held()) {
+                    Log("dinalarga: goes on, %.1f min done, coop.dll built %s %s", tour.Played() / 60000.0, __DATE__, __TIME__);
+                    bridge.ResetCloneSource();
+                    bridge.mirrorActive_ = false;      // jumps and doors too, as a friend's
+                    bridge.NewEnemyPeers();
+                    bridge.EnableBagReceiver(true);
+                    soloMark = false; soloLast = mirror.Frame(*self);
+                    tour.Resume(now);
+                }
+                if (!soloQueue.empty() && !solo.On()) {
+                    Log("dinaprueba: begin, %zu steps, coop.dll built %s %s", soloQueue.size(), __DATE__, __TIME__);
+                    bridge.ResetCloneSource();
+                    bridge.mirrorActive_ = false;      // jumps and doors too: this one stands where a friend would
+                    bridge.NewEnemyPeers();
+                    bridge.EnableBagReceiver(true);
+                    soloFoes.clear(); soloMark = false;
+                    solo.Start(soloQueue, now);
+                    soloQueue.clear();
+                    soloLast = mirror.Frame(*self);
+                }
                 auto frame = mirror.Frame(*self);
-                if (!WorldSpotUsable(frame.pos, &self->pos)) stopMirror("invalid target");
+                std::wstring soloOver;
+                if (tour.On()) {
+                    if (!bridge.IsPaused().value_or(false)) {
+                        SoloIn in; in.now = now; in.own = *self; in.her = bridge.ReadSoloClone(); in.mark = std::exchange(soloMark, false); in.usable = bridge.OwnNear();
+                        if (const auto at = bridge.TakeSwapEnd()) tour.GoOnFrom(*at);
+                        else if (bridge.SwapScene() || soloDown.HerDown() || downed.IsDown()) tour.Skip();
+                        const auto o = tour.Tick(in, bridge.CurrentTask());
+                        for (const auto& l : o.log) Log("dinalarga: %s", l.c_str());
+                        for (const auto& l : o.say) OverlayNotify(Wide(l));
+                        if (o.partner) soloLast = *o.partner;
+                        if (o.finished) { endTour("10 minutes"); soloOver = L"Prueba larga terminada. Manda tlou2-coop.log"; }
+                    }
+                    frame = soloLast;
+                }
+                if (solo.On()) {
+                    if (!bridge.IsPaused().value_or(false)) {
+                        SoloIn in; in.now = now; in.own = *self; in.her = bridge.ReadSoloClone(); in.foes = soloFoes; in.mark = std::exchange(soloMark, false);
+                        in.usable = bridge.OwnNear();
+                        in.ownFoe = self->meleeFoe ? self->meleeFoe->sid : 0;
+                        const auto o = solo.Tick(in);
+                        for (const auto& [key, text] : o.results) {
+                            Log("dinaprueba: %s: %s", key.c_str(), text.c_str());
+                            OverlayNotify(Wide(key + ": " + text));
+                            soloReport.Set(key, text); saveSolo();
+                        }
+                        if (!o.began.empty()) { Log("dinaprueba: %s begins", o.began.c_str()); soloReport.Set(o.began, SoloReport::kOpen); saveSolo(); }
+                        if (!o.say.empty()) OverlayNotify(Wide(o.say));
+                        for (auto d : o.reports) { d.epoch = soloEpoch; bridge.ApplyEnemyDamage(d); }
+                        if (o.finished) {
+                            int good = 0, bad = 0;
+                            for (const auto& r : soloReport.rows) { good += r.second.rfind("OK", 0) == 0; bad += r.second.rfind("OK", 0) != 0 && r.second.rfind("SALTADO", 0) != 0; }
+                            Log("dinaprueba: over, %d ok, %d not%s", good, bad, o.restart ? ", stopped early after an error inside the game" : "");
+                            soloOver = o.restart ? std::wstring(L"Prueba cortada por un error interno. Reinicia el juego y escribe dina para seguir")
+                                                    : L"Prueba terminada: " + std::to_wstring(good) + L" bien, " + std::to_wstring(bad) + L" mal. Manda tlou2-coop.log";
+                        } else soloLast = o.partner;
+                    }
+                    frame = soloLast;
+                }
+                if (!soloOver.empty()) { stopMirror("prueba terminada"); OverlayNotify(soloOver); }   // after the mirror's own notice
+                else if (!WorldSpotUsable(frame.pos, &self->pos)) { if (!tour.On()) stopMirror("invalid target"); }
                 else {
-                    bridge.peerPositionAt_ = GetTickCount64();
-                    feedClone(frame, true);
+                    if (soloDown.On()) {
+                        const auto her = bridge.ReadSoloClone();
+                        soloDown.OwnLies(downed.IsDown());
+                        soloDown.Shape(frame, *self, her.present ? std::optional<Vec3>(her.pos) : std::nullopt);
+                    }
+                    if (!link.On()) { bridge.peerPositionAt_ = GetTickCount64(); feedClone(frame, true); }
+                    else if (now - linkSentAt >= sendEveryMs) { linkSentAt = now; frame.tick = tick; Writer w; Write(w, frame); link.Send(now, kLinkState, w.data()); }
                 }
             }
+        }
+        if (link.On()) {   // what has made it across
+            if (session.peerCount()) { link.Stop(); Log("simlink: off, a real partner is here"); }
+            for (const auto& p : link.Take(now)) {
+                Reader r(p.bytes.data(), p.bytes.size());
+                if (p.kind == kLinkPose) { if (mirror.enabled && !soloDown.HerDown() && !downed.IsDown()) AnimCopyReceive(p.bytes); }
+                else if (p.kind == kLinkDown) { DownWire w; if (Read(r, w)) { downHeard = w; downHeardAt = now; } }
+                else if (PlayerState s; Read(r, s) && linkOrder.Accept(s.tick) && mirror.enabled) { bridge.peerPositionAt_ = now; feedClone(s, true); linkFed = true; }
+            }
+            if (now - linkSaidAt >= 10000) { linkSaidAt = now; if (std::exchange(linkFed, false)) Log("simlink: %s", link.Report().c_str()); else link.Report(); }
+        }
+        {   // Down or up (core/downed.h), in every round.
+            const bool alone = soloDown.On() && mirror.enabled && !session.peerCount();
+            const bool both = downedOn && session.connected() && session.peerCount() == 1;
+            if (soloDown.On() && session.peerCount()) { soloDown.Stop(); Log("downed: solo test off, a real partner is here"); }
+            const bool paused = bridge.IsPaused().value_or(false), scene = bridge.InCinematic();
+            if (!self || scene || (!alone && !both)) downed.Reset();
+            const auto her = bridge.ReadSoloClone();
+            float away = her.present && self ? Distance(her.pos, self->pos) : 1e9f;
+            if (both && self) if (const auto r = remote.find(isHost ? 1 : 0); r != remote.end()) away = std::min(away, Distance(r->second.pos, self->pos));   // her body lags behind where the partner is
+            if (alone && self && !paused && !scene) {
+                std::string log;
+                if (const auto say = soloDown.Tick(now, downed.Wire(), her.present ? std::optional<Vec3>(her.pos) : std::nullopt, away, log); !say.empty()) OverlayNotify(say);
+                if (!log.empty()) Log("downed: %s", log.c_str());
+                if (!link.On()) { downHeard = soloDown.Wire(); downHeardAt = now; }
+                else if (now - downSentAt >= 100) { downSentAt = now; Writer w; Write(w, soloDown.Wire()); link.Send(now, kLinkDown, w.data()); }
+            }
+            DownIn in; in.now = now; in.usable = self && !paused && !scene && (alone || both);
+            in.health = bridge.OwnHealth();
+            if (self) {   // a deep fall kills as always
+                // By how fast it goes down, not by the state: the blow at the end of a fall comes in a state of its own (log 93a32ffb).
+                if (now - downYAt >= 50) { if (now - downYAt < 500 && (downY - self->pos.y) * 1000.f / float(now - downYAt) > 3.f) downDropAt = now; downY = self->pos.y; downYAt = now; }
+                if (now - downDropAt > 400 && self->state != tstate::Fall && self->state != tstate::Jump) downTop = self->pos.y; else downTop = std::max(downTop, self->pos.y);
+                in.falling = self->pos.y < downTop - 3.f; in.dying = self->state == kStateDeath; in.bound = Bound(self->state);
+                if (alone || both) { downTrace.Note(now, in.health, self->state, self->stance); if (in.dying && !downDied) downTrace.Mark(now); downDied = in.dying; }
+            }
+            if (downHeardAt && now - downHeardAt < 3000) in.partner = downHeard;
+            in.partnerNear = alone ? her.present : FreshPeerPosition(now, bridge.peerPositionAt_.load());
+            in.distance = away;
+            in.held = bridge.GameWindowFocused() && (GetAsyncKeyState(reviveKey) & 0x8000);
+            if (xinput) { XINPUT_STATE xs{}; if (xinput(0, &xs) == ERROR_SUCCESS && (xs.Gamepad.wButtons & XINPUT_GAMEPAD_Y)) in.held = true; }
+            const auto o = downed.Tick(in);
+            if (o.log.rfind("down #", 0) == 0) downTrace.Mark(now);
+            if (const auto what = downTrace.Take(now); !what.empty()) Log("downtrace: health, state/stance, from 6 s before to 6 s after:%s", what.c_str());
+            if (!o.log.empty()) Log("downed: %s (health %.0f, %.1f m apart)", o.log.c_str(), in.health, away > 1e8f ? -1.f : away);
+            GameBridge::DownOrders d; d.guard = o.guard; d.down = o.down; d.helping = o.helping; d.reach = o.reach; d.standing = o.standing; d.die = o.die; d.health = o.health;
+            const bool heard = in.partner.has_value() && in.usable;
+            d.herGuard = heard; d.herDown = heard && downHeard.state == DownWire::Down && downHeard.epoch != downed.Wire().raised; d.herHelps = heard && downHeard.helping && downed.IsDown();
+            d.herDead = heard && downHeard.state == DownWire::Dead; d.done = downed.Wire().progress / 100.f; d.herDone = heard ? downHeard.progress / 100.f : 0.f;
+            if (alone && soloDown.TakeKnock()) { d.health = 1; Log("downed: solo: health put at 1, as a deadly blow would"); }
+            static ULONGLONG ordered = 0;   // a second more after the end, so that it is all let go
+            if (alone || both) ordered = now;
+            if (ordered && now - ordered < 1000) bridge.OrderDown(d);
+            if (both && now - downSentAt >= 100) { downSentAt = now; Writer w; Write(w, downed.Wire()); session.SendDown(w.data()); }
+            const bool ui = !o.text.empty();
+            if (ui) OverlaySetPrompt(o.text, o.progress); else if (downUi) OverlayClearPrompt();
+            if (const bool fell = o.log.rfind("down #", 0) == 0; fell) OverlayCue(3); else if (o.log.rfind("picked up", 0) == 0 || o.log.rfind("pick up: done", 0) == 0) OverlayCue(1);
+            downUi = ui;
         }
         bridge.TickHeldPackages(now);
         const bool peerFresh = FreshPeerPosition(GetTickCount64(), bridge.peerPositionAt_.load());
@@ -1880,7 +2280,16 @@ void CoopMain() {
             else if (now - throwIdStarted >= 300000) stopThrowId("timeout");
             else ThrowIdDrain(false);
         }
-        bridge.quickThrowSolo_ = isHost && mirror.enabled && !session.peerCount() && !dinaIsolation;
+        bridge.quickThrowSolo_ = isHost && mirror.enabled && !solo.On() && !tour.On() && !session.peerCount() && !dinaIsolation;
+        // With the clone alone for now: a friend would have to be moved as well.
+        bridge.swapOn_ = swapAsked && isHost && !session.peerCount() && !dinaIsolation && (mirror.enabled || mirror.deadline || tour.On() || solo.On());
+        if (bridge.viewStuckNews_.exchange(false)) OverlayNotify(L"Parece que la camara quedo fija. Abri F8 y escribi: soltar");
+        {   // With a friend the host asks and the other PC answers with its own while the poses come.
+            const bool alone = copyAsked && isHost && !session.peerCount() && (mirror.enabled || mirror.deadline || tour.On() || solo.On());
+            const bool both = session.connected() && session.peerCount() == 1 && (isHost ? copyAsked : poseIn && now - poseIn < 1500);
+            if (static bool was = false; std::exchange(was, both) != both) Log("animcopy: with the other PC: %s", both ? "on" : "off");
+            bridge.copyLoop_ = alone; bridge.copyOn_ = !dinaIsolation && (alone || both);
+        }
         if (now - lastFiring >= 33) { lastFiring = now; bridge.PollFiring(); if (!dinaIsolation) bridge.TickCombat(); }   // also samples the camera yaw sent for her facing (was 100 ms)
         if (now - lastBag >= 33) { lastBag = now; bridge.TickBag(); }
         FaultWatchLog();
@@ -2270,7 +2679,7 @@ void CoopMain() {
             if (isHost) s += L"host - " + std::to_wstring(session.peerCount()) + L" partner(s)";
             else if (session.connected()) s += L"client - ping " + std::to_wstring(session.rttMs(0)) + L" ms";
             else s += L"connecting...";
-            if (mirror.enabled || mirror.deadline) s += Wide(" - Espejo: " + mirrorStatus);
+            if (mirror.enabled || mirror.deadline) s += tour.On() ? L" - Prueba larga: " + std::to_wstring(tour.Played() / 60000) + L" de 10 min" : solo.On() && solo.Current() >= 0 ? Wide(std::string(" - Prueba: ") + SoloPartner::About(solo.Current()).title) : Wide(" - Espejo: " + mirrorStatus);
             if (!bridge.features().localPlayer) s += L" - game link not mapped";
             OverlaySetStatus(s);
         }

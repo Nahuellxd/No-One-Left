@@ -115,24 +115,30 @@ inline bool OutOfView(const Vec3& me, float lookYaw, const Vec3& spot, float bac
 enum class Snap : uint8_t { None, Far, Unseen, Stuck, Level };
 struct SnapRule {
     float farMetres = 25.f, unseenMetres = 1.5f, stuckMetres = 6.f, levelMetres = 1.5f;
-    unsigned farMs = 300, unseenMs = 1000, stuckMs = 4000, levelMs = 3000, spacingMs = 2500;
+    unsigned farMs = 300, unseenMs = 1000, stuckMs = 4000, levelMs = 3000, spacingMs = 2500, heldMs = 2500;
+    float heldMetres = 2.f;
     // err: her smoothed place minus her own, every tick. unseen: neither she nor the place is in our picture.
-    Snap Check(uint64_t now, const Vec3& err, bool unseen) {
+    // still: the partner stands. With them on the move a gap that stays is only being late.
+    Snap Check(uint64_t now, const Vec3& err, bool unseen, bool still = false) {
         const float flat = std::hypot(err.x, err.z), up = std::fabs(err.y);
         Since(far_, now, std::hypot(flat, up) >= farMetres);
         Since(unseen_, now, unseen && std::max(flat, up) >= unseenMetres);
         Since(stuck_, now, flat >= stuckMetres);
         Since(level_, now, up >= levelMetres);
+        // Pushing at a wall, nearer than stuckMetres: she stood like that for 14 s, 3.6 m off (2026-12-25 15:37:09).
+        if (std::hypot(err.x - heldAt_.x, err.z - heldAt_.z) > 0.3f) { heldAt_ = err; held_ = 0; }
+        Since(held_, now, still && flat >= heldMetres);
         if (last_ && now - last_ < spacingMs) return Snap::None;
         const Snap s = far_ && now - far_ >= farMs ? Snap::Far : unseen_ && now - unseen_ >= unseenMs ? Snap::Unseen :
-                       stuck_ && now - stuck_ >= stuckMs ? Snap::Stuck : level_ && now - level_ >= levelMs ? Snap::Level : Snap::None;
-        if (s != Snap::None) { last_ = now; far_ = unseen_ = stuck_ = level_ = 0; }
+                       (stuck_ && now - stuck_ >= stuckMs) || (held_ && now - held_ >= heldMs) ? Snap::Stuck : level_ && now - level_ >= levelMs ? Snap::Level : Snap::None;
+        if (s != Snap::None) { last_ = now; Reset(); }
         return s;
     }
-    void Reset() { far_ = unseen_ = stuck_ = level_ = 0; }
+    void Reset() { far_ = unseen_ = stuck_ = level_ = held_ = 0; }
 private:
     static void Since(uint64_t& at, uint64_t now, bool on) { if (!on) at = 0; else if (!at) at = now; }
-    uint64_t far_ = 0, unseen_ = 0, stuck_ = 0, level_ = 0, last_ = 0;
+    uint64_t far_ = 0, unseen_ = 0, stuck_ = 0, level_ = 0, held_ = 0, last_ = 0;
+    Vec3 heldAt_{};
 };
 
 // Which way of writing her place does the game keep? In the v4 test the write after her own update was undone every frame

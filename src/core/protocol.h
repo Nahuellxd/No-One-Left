@@ -43,6 +43,8 @@ enum class MsgType : uint8_t {
     Paused,             // reliable, either way: pause menu opened or closed
     LogText,            // reliable, client -> host: the partner's mod log lines (debugging)
     FlightSample,        // unreliable, optional experimental flight telemetry (never an impact)
+    PoseFrame,           // unreliable, either way: the sender's own pose for one frame (core/animwire.h)
+    DownState,           // unreliable, either way, over and over: knocked down, up, or helping the other one (core/downed.h)
 };
 
 struct Vec3 { float x = 0, y = 0, z = 0; };
@@ -139,6 +141,7 @@ struct PlayerState {
     std::optional<Vec3> throwFrom;
     std::optional<MeleeFoe> meleeFoe;
     std::optional<ThrowLanding> throwLanding;
+    uint64_t door = 0;   // while opening one: the name of the door, the same on every PC
 };
 
 // Stick for the clone's joypad slot from a wanted world direction. The engine turns a slot
@@ -303,6 +306,7 @@ constexpr uint32_t kWorldMeshMask = 3;
 // kWorldSection: args = the sender's story section (core/sections.h SectionArgs: world, task, task-find ids).
 // Sent on every task change and every 10 s; the other PC offers to go there (section sync, 2026-10-21).
 constexpr uint32_t kWorldSection = 4;
+// 5 is kWorldGlass (core/glass.h).
 // Enemies are keyed by their spawner name's FNV-1a id: both PCs load the same level, and
 // the engine's script natives take that same id (M6, 2026-10-15).
 // pos, yaw: where the sender's copy stands, valid with kEnemyPlaced (core/enemyplace.h).

@@ -20,6 +20,7 @@
 namespace coop {
 
 // getPlayer: start of GetPlayer(); playerHandle: the {ptr,id} global it reads.
+bool RunsOnGameFiber();   // is the caller one of the game's own fibers
 bool FiberHookInstall(uintptr_t getPlayer, uintptr_t playerHandle);
 void FiberHookRemove();
 bool SpawnInitHookInstall(uintptr_t target);
@@ -30,6 +31,18 @@ bool PhaseHookInstall(uintptr_t taskUpdate);
 // so the engine sees a live state-script context. Hooks NativeObject::Invoke.
 bool ScriptHookInstall(uintptr_t nativeInvoke, uintptr_t ssContextGetter);
 void RunInScriptContext(std::function<void()> fn);
+// While on, a state script speaks of the clone wherever it says "player" (core/reach.h RealOpen); off by itself after ms. Both are asked for
+// anew, never kept: the game moves its things about in memory (log 474e9fbe: the clone was elsewhere three times in a second, and it crashed).
+void ScriptFor(uintptr_t (*instance)(), uintptr_t (*clone)(), unsigned ms);
+void ScriptForEnd();
+void SetScriptAsker(uintptr_t fn);   // the game's own "which script is this": fn(context, -1)
+// Leave: she is done with it, so that script hears our pad's stick moved away (core/reach.h PadAsk).
+void ScriptForLeave();
+// While called (each script tick): a hand of our own player tied to what the partner opens (at x, z) is hers. players: their table; pos: where a body
+// keeps its place; alone: also the other job that bends arms leaves ours. Said: since the last time, a line each.
+void HandTie(uintptr_t players, size_t pos, float x, float z, bool alone); std::vector<std::string> HandTieSaid(); void HandTieRemove();
+struct ScriptCall { uintptr_t native; unsigned times; bool named; };   // named: our player was among its values
+unsigned ScriptForCalls(std::vector<ScriptCall>* list = nullptr);      // how many since it was turned on
 // Player bump sender (rva 0xB3C330): skip bumps against the process with this id
 // (the reverse puppet), so she does not step out of the hidden player's way. 0 = off.
 bool BumpHookInstall(uintptr_t target);
@@ -91,17 +104,24 @@ bool CamAssistHookInstall(uintptr_t target);
 uint32_t CamAssistSkips();
 uint32_t CamAssistFaults();
 bool CamLocatorHookInstall(uintptr_t target);
+bool BlendHookInstall();   // false = moves of two bodies are not safe on the clone
+bool BlowCameraHooksInstall();   // no camera for the clone's blows; false = one of the two could not be hooked
+void BlowCameraCounts(uint32_t& skipped, uint32_t& null);
 void SetCloneCameraLocator(bool on, const float loc[8]);
 void AimTrace(bool on);            // note who asks for our aim and camera, and for hers
 void AimTraceLog(bool counts);     // write it down, and the code of one new caller
-bool OwnCameraRotation(float (&q)[4]);   // game fiber, needs the locator hook
+bool OneFrameSwitch(const char* native);
+void LogCodeOnce(const char* name, uintptr_t inside, size_t most);
+bool OwnCameraRotation(float (&q)[4], Vec3* at = nullptr);   // game fiber, needs the locator hook
 uint32_t CloneCameraAnswers();   // access violations caught in the camera assist (removed clone)
 bool CamPickHookInstall(uintptr_t target);
 bool CloneAimHooksInstall(uintptr_t dirFn, uintptr_t rayFn);
 void SetCloneAim(bool on, float dx, float dy, float dz, float ex, float ey, float ez);
 uint32_t CloneAimHits();
 bool PickupHookInstall(uintptr_t target);
-std::vector<uintptr_t> TakePickedUp();
+struct PickedUp { char name[96]; };   // read when it is taken: a moment later the process may be gone
+std::vector<PickedUp> TakePickedUp();
+uint32_t PickedUpCount();
 // Friendly fire (core/combat.h): SendAttack (rva 0x3921E0), PostAttack (0x392070) and
 // Player::HandleAttackEvent (0xB7AF30) judge every attack by its two ends; curProc = the current
 // process getter (0x133D360), the attacker when the AttackInfo names none.
@@ -136,6 +156,8 @@ std::optional<ThrowLanding> OwnThrowLanding(unsigned maxAgeMs);   // our last la
 void SetPartnerLanding(const ThrowLanding& l);   // theirs: the clone's next launch goes there
 // The line of each bullet (core/shotray.h): ours is noted as the game works it out, hers is replaced by the partner's.
 bool FireRayHookInstall();
+void SceneRelayArm(uintptr_t dina, uintptr_t clone, uintptr_t send);   // send: the game's own event sender; the animations the game gives dina are given to the clone too; 0, 0 stops it
+int SceneRelayTake();                                  // how many since last asked, -1 after an error
 void SetExactShots(bool on);
 ShotRayLog& OwnShotRays();
 ShotRayBook& PartnerShotRays();
@@ -144,8 +166,11 @@ bool TakeCloneShotNote(CloneShotNote& out);   // one per bullet of hers, for the
 // Called after each update of player 0 (ours) and 1 (the clone), every frame.
 void SetAfterUpdate(void (*fn)(uintptr_t player, int index));
 void SetBeforeUpdate(void (*fn)(uintptr_t player, int index));   // player 1 only, right before her own update
-void LogNextStepCode();
-void PlaceWatchStart(uintptr_t place);   // mod thread
+void SetFrameTask(void (*fn)());         // once a frame, where the game's scripts do their work
+void HideClonePrompts(uintptr_t clone, bool hide);   // game fiber, asked again within 300 ms
+void ClonePromptsFree(unsigned ms);      // a blow is about to be started for her: her controller answers for itself
+uintptr_t PromptSwitch(const char* native);
+void PlaceWatchStart(uintptr_t place, uintptr_t second = 0, bool code = true);   // mod thread; code: also what the code that writes is
 void PlaceWatchTick();                   // mod thread
 bool OwnAimRay(float (&out)[6], unsigned maxAgeMs);   // the game's last aim ray for our own player: start, direction
 // Logs the first bytes of a few named natives (read only), to settle how they are called.
@@ -176,6 +201,7 @@ void SetOwnPlayerSource(uintptr_t (*fn)());  // who GetPlayer() is while our que
 // Player 1's facing, written around her Player::Active::Update each frame (yaw in radians).
 void SetCloneFacing(bool on, float yaw, uint32_t rotOffset);
 uint32_t CommandGroupSkips();
+std::string CommandGroupsOn();   // " group:ours/hers/left out" for each that is not even
 std::string LevelListenerSkips();
 uint32_t CamPickSkips();
 uint32_t CheckpointWrites();

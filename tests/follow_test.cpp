@@ -41,11 +41,11 @@ int main() {
         d.Partner(100, kStateMove, {5, 0, 5}, 1.f); d.Partner(130, kStateDoor, {5, 0, 5}, 1.f); d.Partner(160, kStateDoor, {6, 0, 6}, 1.f);
         assert(d.Spot().x == 5);
         auto o = d.Update(170, kStateMove, {4, 0, 5}); assert(o.say == DoorFollow::Out::Say::Asked && !o.press && !o.busy);   // still walking
-        o = d.Update(300, kStateMove, {4.9f, 0, 5}); assert(o.press && o.busy && !o.place);
-        assert(d.Update(400, kStateMove, {4.9f, 0, 5}).press);
+        o = d.Update(300, kStateMove, {4.9f, 0, 5}); assert(o.ask == 1 && !o.press && o.busy && !o.place);   // by name first
+        o = d.Update(400, kStateMove, {4.9f, 0, 5}); assert(!o.ask && !o.press && o.busy);
         o = d.Update(420, kStateDoor, {4.9f, 0, 5}); assert(o.say == DoorFollow::Out::Say::Opened && !o.busy);
         assert(!d.Update(500, kStateDoor, {4.9f, 0, 5}).busy);
-        d.Partner(600, kStateMove, {}, 0); d.Partner(5000, kStateDoor, {1, 0, 1}, 0); assert(d.Update(5001, kStateMove, {1, 0, 1}).press);   // the next door
+        d.Partner(600, kStateMove, {}, 0); d.Partner(5000, kStateDoor, {1, 0, 1}, 0); assert(d.Update(5001, kStateMove, {1, 0, 1}).ask == 1);   // the next door
     }
     {   // she cannot get there: put there once, faced again after three presses, and given up in the end
         DoorFollow d; d.Partner(1, kStateMove, {}, 0); d.Partner(2, kStateDoor, {5, 0, 5}, 0);
@@ -56,7 +56,7 @@ int main() {
             if (o.press && !was) ++edges;
             was = o.press; gave |= o.say == DoorFollow::Out::Say::GaveUp;
         }
-        assert(places == 2 && edges == 5 && gave && d.Presses() == 5);
+        assert(places == 2 && edges == 3 && gave && d.Presses() == 5);
     }
     { DoorFollow d; d.Partner(1, kStateDoor, {}, 0); assert(!d.Update(2, 0, {}).busy); }   // joined while they were at it: not ours to repeat
     {   // deaths: npc-die, again, then npc-kill once; nothing more when it is dead

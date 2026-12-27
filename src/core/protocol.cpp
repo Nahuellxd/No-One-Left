@@ -92,8 +92,8 @@ void Write(Writer& w, const PlayerState& s) {
     w.u64(s.combat.weapon); w.u64(s.combat.grenade); w.u16(static_cast<uint16_t>(s.combat.clip)); w.u8(s.combat.flags);
     w.u8(s.combat.fireSeq); w.u8(s.combat.throwSeq); w.u8(s.combat.reloadSeq); w.u8(s.combat.meleeSeq);
     const size_t rays = std::min(s.shotRays.size(), kShotRaysWire);
-    if (s.releaseView || s.storyDina || s.combat.meleeAction || s.throwFrom || s.throwLanding || rays || s.meleeFoe) {
-        w.u8((s.releaseView ? 1 : 0) | (s.storyDina ? 2 : 0) | (s.combat.meleeAction ? 4 : 0) | (s.throwFrom ? 8 : 0) | (s.throwLanding ? 16 : 0) | (rays ? 32 : 0) | (s.meleeFoe ? 64 : 0));
+    if (s.releaseView || s.storyDina || s.combat.meleeAction || s.throwFrom || s.throwLanding || rays || s.meleeFoe || s.door) {
+        w.u8((s.releaseView ? 1 : 0) | (s.storyDina ? 2 : 0) | (s.combat.meleeAction ? 4 : 0) | (s.throwFrom ? 8 : 0) | (s.throwLanding ? 16 : 0) | (rays ? 32 : 0) | (s.meleeFoe ? 64 : 0) | (s.door ? 128 : 0));
         if (s.releaseView) { w.f32(s.releaseView->yaw); w.f32(s.releaseView->pitch); }
         if (s.storyDina) w.vec(*s.storyDina);
         if (s.combat.meleeAction) w.u64(s.combat.meleeAction);
@@ -101,6 +101,7 @@ void Write(Writer& w, const PlayerState& s) {
         if (s.throwLanding) { w.vec(s.throwLanding->at); w.f32(s.throwLanding->time); w.u8(s.throwLanding->n); }
         if (rays) { w.u8(static_cast<uint8_t>(rays)); for (size_t i = 0; i < rays; ++i) { w.u8(s.shotRays[i].seq); w.vec(s.shotRays[i].from); w.vec(s.shotRays[i].dir); } }
         if (s.meleeFoe) { w.u64(s.meleeFoe->sid); w.vec(s.meleeFoe->pos); w.f32(s.meleeFoe->yaw); }
+        if (s.door) w.u64(s.door);
     }
 }
 bool Read(Reader& r, PlayerState& s) {
@@ -123,6 +124,7 @@ bool Read(Reader& r, PlayerState& s) {
     s.throwFrom.reset();
     s.throwLanding.reset();
     s.meleeFoe.reset();
+    s.door = 0;
     s.shotRays.clear();
     s.combat = CombatWire{};
     if (r.ok() && r.remaining() >= 23) {
@@ -130,7 +132,6 @@ bool Read(Reader& r, PlayerState& s) {
         s.combat.fireSeq = r.u8(); s.combat.throwSeq = r.u8(); s.combat.reloadSeq = r.u8(); s.combat.meleeSeq = r.u8();
         if (r.remaining()) {
             const auto ext = r.u8();
-            if (ext & ~127) return false;
             if (ext & 1) {
                 ThrowView v{r.f32(), r.f32()};
                 if (!v.Valid()) return false;
@@ -166,6 +167,7 @@ bool Read(Reader& r, PlayerState& s) {
                 if (!r.ok() || !f.sid || !std::isfinite(f.pos.x) || !std::isfinite(f.pos.y) || !std::isfinite(f.pos.z) || !std::isfinite(f.yaw)) return false;
                 s.meleeFoe = f;
             }
+            if (ext & 128) { s.door = r.u64(); if (!r.ok() || !s.door) return false; }
         }
     }
     return r.ok();
