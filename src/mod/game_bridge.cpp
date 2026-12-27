@@ -2223,13 +2223,14 @@ static int KillClone() {
 // it hung (776441e9, 10:33:49), and it closed on its own check "FixedSizeHeap::Free dataIn == pHeapBlock" (323b7a3d, 11:08:34).
 // Whenever she went first (modes 1 and 5) the load was fine. So here she goes inside the request, before the game hears of it.
 // The game's removal of one character, the one kill-entity ends in (0xD4F0F4), and what it checks before (0x13414EC).
+struct Fns { uintptr_t kill = 0, manager = 0; };
+static Fns FindRemoval() {   // apart: MSVC takes no __try next to objects to clean up
+    const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
+    const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
+    return body ? Fns{call(body + 0x134), call(body + 0xE4)} : Fns{};
+}
 static const char* KillCloneNow() {
-    struct Fns { uintptr_t kill = 0, manager = 0; };
-    static const Fns f = [] {
-        const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
-        const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
-        return body ? Fns{call(body + 0x134), call(body + 0xE4)} : Fns{};
-    }();
+    static const Fns f = FindRemoval();
     const uintptr_t her = CloneProcess();
     if (!her) return "there is no clone";
     if (BeingRemoved(her)) return "the game is at it already";
@@ -4062,13 +4063,14 @@ void GameBridge::SayContainer(const char* when, uint64_t thing) {
     Log("open: %s: its script is at %016llx, to be used %d, what it gave %016llx", when, (unsigned long long)say[0], int(say[1] & 0xFF), (unsigned long long)say[2]);
 }
 // The script a thing of the world runs, as kill-entity asks for it (0xD4F031).
+static uintptr_t FindScriptOf() {   // apart: MSVC takes no __try next to objects to clean up
+    const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
+    const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
+    if (body) SetScriptAsker(call(body + 0xAA));
+    return body ? call(body + 0x71) : 0;
+}
 static uintptr_t ScriptOf(uintptr_t process) {
-    static const uintptr_t fn = [] {
-        const auto image = MainModule(); const auto call = [&](uintptr_t at) -> uintptr_t { const auto op = Read<uint8_t>(at); const auto d = Read<int32_t>(at + 1); const uintptr_t to = op && *op == 0xE8 && d ? at + 5 + *d : 0; return to >= image.text && to < image.text + image.textSize ? to : 0; };
-        const uintptr_t native = NativeByName("kill-entity"), body = native ? call(native + 0x13) : 0;
-        if (body) SetScriptAsker(call(body + 0xAA));
-        return body ? call(body + 0x71) : 0;
-    }();
+    static const uintptr_t fn = FindScriptOf();
     if (!fn || !process) return 0;
     __try { return reinterpret_cast<uintptr_t (*)(uintptr_t)>(fn)(process); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
